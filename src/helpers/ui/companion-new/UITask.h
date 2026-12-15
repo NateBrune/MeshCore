@@ -20,6 +20,10 @@
   #include <helpers/ui/GenericVibration.h>
 #endif
 
+#ifdef UI_HAS_TAP_INPUT
+  #include <helpers/ui/LIS3DHTap.h>
+#endif
+
 #include <helpers/ui/AbstractUITask.h>
 #include <helpers/CompanionNodePrefs.h>
 
@@ -74,6 +78,10 @@ class UITask : public AbstractUITask {
 
 #ifdef PIN_USER_BTN_ANA
   unsigned long _analogue_pin_read_millis = millis();
+#endif
+#ifdef UI_HAS_TAP_INPUT
+  LIS3DHTap tap_input;
+  unsigned long _last_btn_down = 0;
 #endif
 #if UI_HAS_JOYSTICK
   bool _locked = false;

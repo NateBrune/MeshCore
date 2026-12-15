@@ -97,6 +97,10 @@ public:
 #else
   uint8_t ui_gps_action = 0;
 #endif
+#ifdef UI_HAS_TAP_INPUT
+  uint8_t ui_tap_wake = 0;     // double tap turns the display on
+  uint8_t ui_tap_button = 0;   // double tap acts as a button click (while the display is on)
+#endif
 #endif
 
 private:
@@ -273,6 +277,10 @@ private:
   	def("off_keep_msgs", _parent->ui_auto_off_keep_msgs);
     def("nd_name", _parent->ui_nd_name);
     def("gps_act", _parent->ui_gps_action);
+#ifdef UI_HAS_TAP_INPUT
+    def("tap_wake", _parent->ui_tap_wake);
+    def("tap_btn", _parent->ui_tap_button);
+#endif
     }
   public:
     UI_Prefs(NodePrefs* parent) : _parent(parent) {}

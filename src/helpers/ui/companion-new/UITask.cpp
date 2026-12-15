@@ -20,6 +20,8 @@
 
 #define LONG_PRESS_MILLIS   1200
 
+#define TAP_BTN_HOLDOFF_MILLIS  500   // ignore taps this long after a button press
+
 // Used both for recent adverts and discovered nodes
 #ifndef UI_RECENT_LIST_SIZE
   #define UI_RECENT_LIST_SIZE 4
@@ -1040,6 +1042,10 @@ void UITask::setCurrScreen(UIScreen* c) {
 */
 void UITask::shutdown(bool restart){
 
+  #ifdef UI_HAS_TAP_INPUT
+  tap_input.check(false);   // power down the accelerometer
+  #endif
+
   #ifdef PIN_BUZZER
   /* note: we have a choice here -
      we can do a blocking buzzer.loop() with non-deterministic consequences
@@ -1157,7 +1163,22 @@ void UITask::loop() {
     } else if (ev == BUTTON_EVENT_TRIPLE_CLICK) {
       c = handleTripleClick(KEY_SELECT);
     }
+#ifdef UI_HAS_TAP_INPUT
+    if (analog_btn.isPressed()) _last_btn_down = millis();
+#endif
     _analogue_pin_read_millis = millis();
+  }
+#endif
+#ifdef UI_HAS_TAP_INPUT
+  if (isButtonPressed()) _last_btn_down = millis();
+  if (tap_input.check(_node_prefs->ui_tap_wake || _node_prefs->ui_tap_button)
+      && c == 0 && _display != NULL
+      && millis() - _last_btn_down > TAP_BTN_HOLDOFF_MILLIS) {   // pressing a button also shakes the device
+    if (_display->isOn()) {
+      if (_node_prefs->ui_tap_button) c = checkDisplayOn(KEY_NEXT);   // same as a button click
+    } else if (_node_prefs->ui_tap_wake) {
+      checkDisplayOn(0);
+    }
   }
 #endif
 #if defined(DISP_BACKLIGHT) || defined(EXP_PIN_BACKLIGHT)

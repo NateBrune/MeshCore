@@ -2384,6 +2384,28 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     sprintf(reply, "> %d", _prefs.ui_nd_name);
     return true;
   }
+#ifdef UI_HAS_TAP_INPUT
+  if (memcmp(command, "set ui.tap_wake", 15) == 0) {
+    _prefs.ui_tap_wake = atoi(&command[15]) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_tap_wake);
+    return true;
+  }
+  if (memcmp(command, "set ui.tap_button", 17) == 0) {
+    _prefs.ui_tap_button = atoi(&command[17]) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_tap_button);
+    return true;
+  }
+  if (memcmp(command, "get ui.tap_wake", 15) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_tap_wake);
+    return true;
+  }
+  if (memcmp(command, "get ui.tap_button", 17) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_tap_button);
+    return true;
+  }
+#endif
 #endif
 
   return false;  // not handled

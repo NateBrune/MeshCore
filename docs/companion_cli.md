@@ -537,6 +537,24 @@ When screen is not blanked, it is not refreshed any more. To let the user aware 
 
 ---
 
+#### Double tap to wake the screen or press the button
+**Usage:**
+- `set ui.tap_wake <state>`
+- `get ui.tap_wake`
+- `set ui.tap_button <state>`
+- `get ui.tap_button`
+
+**Parameters:**
+- `state`: `0` to disable, `1` to enable
+
+**Default:** `0`
+
+With `ui.tap_wake`, double tapping the device turns the screen on. With `ui.tap_button`, a double tap acts as a single click of the user button while the screen is on.
+
+**Note:** Only available on RAK4631, with a LIS3DH accelerometer (RAK1904). Sensitivity is set at build time with `TAP_THRESHOLD` (1-127, default 40, lower is more sensitive). If a RAK12500 GPS shares the accelerometer's power rail, taps are not detected while the GPS is off.
+
+---
+
 #### Display backlight timeout
 **Usage:**
 - `set ui.backlight_delay <delay>`
