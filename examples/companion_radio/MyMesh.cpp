@@ -2395,6 +2395,16 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     sprintf(reply, "> %d", _prefs.ui_double_tap);
     return true;
   }
+  if (memcmp(command, "set ui.triple_tap", 17) == 0) {
+    _prefs.ui_triple_tap = atoi(&command[17]) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_triple_tap);
+    return true;
+  }
+  if (memcmp(command, "get ui.triple_tap", 17) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_triple_tap);
+    return true;
+  }
 #endif
 #endif
 

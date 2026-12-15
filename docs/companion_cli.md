@@ -551,6 +551,20 @@ When screen is not blanked, it is not refreshed any more. To let the user aware 
 
 ---
 
+#### Triple tap acts as a long press
+**Usage:**
+- `set ui.triple_tap <state>`
+- `get ui.triple_tap`
+
+**Parameters:**
+- `state`: `0` to disable, `1` to enable
+
+**Default:** `0`
+
+**Note:** Only while the screen is on, and not on the hibernate page. Double taps then respond about half a second later, as the node waits for a third tap. Only on RAK4631 with a RAK1904 accelerometer.
+
+---
+
 #### Display backlight timeout
 **Usage:**
 - `set ui.backlight_delay <delay>`

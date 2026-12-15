@@ -260,6 +260,16 @@ public:
     recent_next_idx = 0;
   }
 
+#ifdef UI_HAS_TAP_INPUT
+  bool isShutdownPage() const {
+  #ifndef UI_NO_HIBERNATE
+    return _page == HomePage::SHUTDOWN;
+  #else
+    return false;
+  #endif
+  }
+#endif
+
   void addToRecents(ContactInfo &contact) {
     auto p = &recent[recent_next_idx];
     recent_next_idx = (recent_next_idx + 1) % UI_RECENT_LIST_SIZE;
@@ -1169,9 +1179,19 @@ void UITask::loop() {
 #endif
 #ifdef UI_HAS_TAP_INPUT
   if (isButtonPressed()) _last_btn_down = millis();
-  if (tap_input.check(_node_prefs->ui_double_tap) && c == 0
-      && millis() - _last_btn_down > 500) {   // pressing a button also shakes the device
-    c = checkDisplayOn(KEY_NEXT);   // same as a button click
+  bool disp_on = _display != NULL && _display->isOn();
+  int taps = tap_input.check(_node_prefs->ui_double_tap || _node_prefs->ui_triple_tap,
+                             disp_on && _node_prefs->ui_triple_tap);
+  if (c == 0 && millis() - _last_btn_down > 750) {   // pressing a button also shakes the device
+    if (taps == 2 && _node_prefs->ui_double_tap) {
+      c = checkDisplayOn(KEY_NEXT);   // same as a button click
+    } else if (taps == 3) {
+      c = checkDisplayOn(KEY_ENTER);   // same as a long press, but never enters CLI rescue or hibernates
+      if (curr == home && ((HomeScreen *) home)->isShutdownPage()) {
+        c = 0;
+        showAlert("Use the button", 1000);
+      }
+    }
   }
 #endif
 #if defined(DISP_BACKLIGHT) || defined(EXP_PIN_BACKLIGHT)
