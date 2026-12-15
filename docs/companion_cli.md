@@ -537,6 +537,20 @@ When screen is not blanked, it is not refreshed any more. To let the user aware 
 
 ---
 
+#### Double tap acts as a button click
+**Usage:**
+- `set ui.double_tap <state>`
+- `get ui.double_tap`
+
+**Parameters:**
+- `state`: `0` to disable, `1` to enable
+
+**Default:** `0`
+
+**Note:** Like a button click, it turns the screen on, or shows the next page if it is already on. Only on RAK4631 with a RAK1904 accelerometer.
+
+---
+
 #### Display backlight timeout
 **Usage:**
 - `set ui.backlight_delay <delay>`
