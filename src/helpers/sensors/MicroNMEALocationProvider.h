@@ -79,6 +79,18 @@ class MicroNMEALocationProvider : public LocationProvider {
             _gsa_ms = millis();
         }
     }
+    // $--RMC,<time>,<status>,<lat>,<N/S>,<lon>,<E/W>,<knots>,<course>,... The course can be empty while standing
+    void saveMotion(const char* s) {
+        for (int i = 0; i < 8 && s != NULL; i++) {
+            s = strchr(s, ',');
+            if (s != NULL) s++;
+        }
+        const bool hasCourse = s != NULL && *s >= '0' && *s <= '9';
+        _motion.speed = hasCourse && nmea.getSpeed() > 0 ? nmea.getSpeed() * 0.000514444f : 0;   // 1/1000 knots
+        _motion.course = hasCourse ? nmea.getCourse() * 0.0000174533f : 0;                       // 1/1000 degrees
+        _motion.measuredAt = millis();
+        _motion.valid = true;
+    }
     // 0 (unknown) if the receiver does not send GSA, or sent none recently
     uint8_t currentFixMode() const {
         return (_gsa_fix_mode != 0 && (uint32_t)(millis() - _gsa_ms) <= 2000) ? _gsa_fix_mode : 0;
@@ -403,6 +415,7 @@ public:
                     if (parsed && nmea.isValid() &&
                         (strcmp(messageId, "GGA") == 0 || strcmp(messageId, "RMC") == 0)) {
                         if (!saveFix()) continue;  // incoherent snapshot
+                        if (strcmp(messageId, "RMC") == 0) saveMotion(nmea.getSentence());
                         if (_firstFixInWindow == 0) {
                             _firstFixInWindow = millis();
                             fixStatsFix((uint32_t)(_firstFixInWindow - _acquisitionStarted));

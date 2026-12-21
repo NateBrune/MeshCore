@@ -545,7 +545,7 @@ When screen is not blanked, it is not refreshed any more. To let the user aware 
 **Parameters:**
 - `state`: `0` to disable, `1` to enable
 
-**Default:** `0`
+**Default:** `1`
 
 **Note:** Like a button click, it turns the screen on, or shows the next page if it is already on. Only on RAK4631 with a RAK1904 accelerometer.
 
@@ -559,9 +559,48 @@ When screen is not blanked, it is not refreshed any more. To let the user aware 
 **Parameters:**
 - `state`: `0` to disable, `1` to enable
 
-**Default:** `0`
+**Default:** `1`
 
 **Note:** Only while the screen is on, and not on the hibernate page. Double taps then respond about half a second later, as the node waits for a third tap. Only on RAK4631 with a RAK1904 accelerometer.
+
+---
+
+#### Idle show
+**Usage:**
+- `set ui.idle <mode>`
+- `get ui.idle`
+
+**Parameters:**
+- `mode`: `0` = off, `1` = the screen stays off, but lights up with the map page (or the radar) for a few seconds when a packet arrives, and shows the way it took, `2` = runs instead of turning the screen off
+
+**Default:** `1`
+
+**Note:** Not while the map or radar page is open, as these keep the screen on. Shows the map, nearby nodes, a radar, some numbers about the mesh and the time (with `ui.show_clock`). A press of a button or a tap ends it. With `1`, packets light it up for 9 seconds, up to 30 if more follow, and not again for the next 10. Messages always do, and their text comes after that if the app isn't connected. A ping or trace from the app stays for a minute after its answer. A press or tap closes it, or otherwise keeps the map open. It can also be started with a long press on the first page. Not shown below 3.55 V, and then not before 3.65 V again, unless on external power. The screen and processor use more power than usual while it runs, and OLED screens wear with use. Only on boards with a map page (see below).
+
+---
+
+#### Map and radar pages
+**Usage:**
+- `get ui.map`
+- `set ui.miles <state>`
+- `get ui.miles`
+
+**Parameters:**
+- `state`: `0` for km, `1` for miles
+
+**Default:** `0`
+
+**Note:** `get ui.map` shows the areas of the installed map. To install one, choose the areas with the [map maker](map_maker.html), press the reset button of the board twice and drop the downloaded `.uf2` file on the USB drive that appears. This keeps the firmware, contacts and messages.
+
+A long press goes through the zoom levels: the whole mesh, then the wider area around you, then your surroundings, then a closer look with streets and trails, and back. When zoomed in, a click goes to the closest node, and more clicks to the next ones, at the same zoom level. Long presses then go through the levels for that node, where the third one shows the way to it, and after the closer look at the node there's one more: a closer look at where you are, with the start of the way. The second one is left out if it would look the same. In the whole mesh, the chosen node stays marked and a click goes to the next page. When the screen turns on again, the map is as it was. Well known places and names only show when zoomed in. Contacts that are favorites in the app are stars. The ping around this node shows about how far its signal goes, to scale, from the transmit power, frequency, bandwidth and spreading factor. The faint ring is a typical range between houses and trees, and the ping ends where it can get with a clear view to a node 10 metres up. It learns from the signal of nodes that are heard directly, whose number is shown when zoomed in on this node, assuming that they send with 22 dBm. A restart makes it start over. This remains an estimate: hills, buildings and the antenna matter a lot. For the chosen node, the bars and dBm show how strong this node's signal arrives there: as measured by a repeater if it's the first one of a trace started in the app, else from its own signal when it's heard directly, else estimated from the distance, with a question mark. A ping or trace that's started in the app shows on the map page, with the signal at every hop and back here (SNR) and the time it took, until a click or long press closes it. Without an answer it falls apart and goes away by itself. Taps do the same: a double tap is a click (`ui.double_tap`), a triple tap is a long press (`ui.triple_tap`). Packets hop along the way they took, as far as the repeaters are known and share their location. The row of dots on the left shows every hop, from the sender to this node. The path of a packet stays on the map and gets fainter, and the last one stays for up to 10 minutes.
+
+Zoomed in on a node, the map draws a way there on foot if it finds one, up to about 10 km. It only knows the roads and trails of the map, which are the larger ones, not whether they are open or safe to walk on. Without a way there's a straight line. The last line tells the direction, the length of the way, and while you move, where to turn.
+
+The radar page works everywhere. Without a map of the area, the map page is skipped. A long press goes to a compass that points to a node and back, and clicks go through the nodes: favorites first, then other contacts, then repeaters. The node has no magnetometer, so directions are relative to north, or to where you're heading while you walk with GPS on (`gps_interval` 0). GPS measures this every second. With an accelerometer (RAK1904), the heading also stays right while you stand. It can't feel you turn on the spot, so a small triangle at the top of the compass marks straight ahead, and blinks when you may have turned around since you last walked.
+
+Both pages keep the screen on until the battery is below 3.55 V. Only contacts that share their location are shown.
+
+Only on RAK4631 at present.
 
 ---
 

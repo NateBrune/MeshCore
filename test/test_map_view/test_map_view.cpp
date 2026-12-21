@@ -1,0 +1,1030 @@
+#include <gtest/gtest.h>
+
+#include <vector>
+
+#include "../../src/helpers/ui/companion-new/MapView.h"
+
+static uint32_t crc32(const uint8_t* p, size_t len) {
+  uint32_t c = 0xFFFFFFFF;
+  while (len--) {
+    c ^= *p++;
+    for (int i = 0; i < 8; i++) c = (c >> 1) ^ ((c & 1) ? 0xEDB88320 : 0);
+  }
+  return ~c;
+}
+
+// A map with a square lake of 800 x 800 m at 40 N, 75 W
+struct TestMap {
+  alignas(4) uint8_t data[256];
+  uint32_t size;
+
+  TestMap() {
+    memset(data, 0, sizeof(data));
+    MapPack::Area a = { 40, -75, 8 / 111320.0f, 8 / 85275.0f, 4000, 16000, 80, 1, "Lake" };
+    MapPack::Feature f = { MapPack::WATER, MapPack::FINE, 1, 96, -50, -50, 50, 50 };
+    const int16_t start[3] = { -50, -50, 4 };
+    const int8_t steps[8] = { 100, 0, 0, 100, -100, 0, 0, -100 };
+    memcpy(data + 32, &a, sizeof(a));
+    memcpy(data + 80, &f, sizeof(f));
+    memcpy(data + 96, start, 6);
+    memcpy(data + 102, steps, 8);
+    size = 110;
+    finish();
+  }
+  void finish() {
+    const uint16_t info[2] = { 1, 1 };
+    memcpy(data, "MCM1", 4);
+    memcpy(data + 4, &size, 4);
+    memcpy(data + 12, info, 4);
+    uint32_t crc = crc32(data + 12, size - 12);
+    memcpy(data + 8, &crc, 4);
+  }
+};
+
+static void add(MapView& m, uint8_t k0, uint8_t k1, const char* name, float lat, float lon, bool relay = true) {
+  const uint8_t key[4] = { k0, k1, 0, 0 };
+  m.addNode(key, name, lat, lon, 1000, relay);
+}
+
+static int count(const MapCanvas& c) {
+  int n = 0;
+  for (int y = 0; y < MapCanvas::H; y++) {
+    for (int x = 0; x < MapCanvas::W; x++) n += c.get(x, y);
+  }
+  return n;
+}
+
+TEST(MapPack, RejectsMissingAndDamagedMaps) {
+  MapPack pack;
+  alignas(4) uint8_t erased[64];
+  memset(erased, 0xFF, sizeof(erased));
+  EXPECT_FALSE(pack.open(erased, sizeof(erased)));
+
+  TestMap map;
+  ASSERT_TRUE(pack.open(map.data, sizeof(map.data)));
+  EXPECT_STREQ("Lake", pack.area(0)->name);
+  EXPECT_FALSE(pack.open(map.data, map.size - 1));
+  for (uint32_t i = 0; i < map.size; i++) {
+    map.data[i] ^= 0x10;
+    EXPECT_FALSE(pack.open(map.data, sizeof(map.data))) << "byte " << i;
+    map.data[i] ^= 0x10;
+  }
+}
+
+TEST(MapPack, ReaderStopsAtTheEndOfTheFile) {
+  TestMap map;
+  const uint16_t parts = 500, points = 60000;
+  memcpy(map.data + 82, &parts, 2);
+  memcpy(map.data + 100, &points, 2);
+  map.finish();
+  MapPack pack;
+  ASSERT_TRUE(pack.open(map.data, sizeof(map.data)));
+  MapPack::Reader r(pack, pack.features(pack.area(0)));
+  int x, y, n = 0;
+  while (r.nextPart(x, y)) {
+    while (r.nextPoint(x, y)) n++;
+  }
+  EXPECT_EQ(4, n);
+}
+
+TEST(MapView, ShowsMapOnlyWhereThereIsOne) {
+  TestMap map;
+  MapView with, without;
+  ASSERT_TRUE(with.openMap(map.data, sizeof(map.data)));
+  for (auto m : { &with, &without }) {
+    m->setPosition(true, 40, -75, 0);
+    add(*m, 1, 0, "A", 40.001f, -75.001f);
+    ASSERT_TRUE(m->onKey(MapView::ENTER, 0));
+    if (m->isAtMe()) m->onKey(MapView::NEXT, 0);   // that's only there with a map
+    ASSERT_STREQ("A", m->selected()->name);
+    m->renderPage(1000, 1000, 1, 5);
+  }
+  EXPECT_NE(0, memcmp(with.canvas().rows, without.canvas().rows, sizeof(with.canvas().rows)));
+
+  // far from the map, both show the compass
+  for (auto m : { &with, &without }) {
+    m->setPosition(true, 50, 10, 0);
+    m->clearNodes();
+    add(*m, 1, 0, "A", 50.001f, 10.001f);
+    m->renderPage(5000, 1000, 1, 5);
+  }
+  EXPECT_EQ(0, memcmp(with.canvas().rows, without.canvas().rows, sizeof(with.canvas().rows)));
+}
+
+TEST(MapView, SortsByDistanceAndKeepsTheClosest) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < MapView::MAX_NODES + 40; i++) add(m, i, 1, "n", 41 - i * 0.005f, -75);
+  const int max_nodes = MapView::MAX_NODES;
+  ASSERT_EQ(max_nodes, m.numNodes());
+  for (int i = 1; i < m.numNodes(); i++) EXPECT_LE(m.node(i - 1).dist, m.node(i).dist);
+  EXPECT_NEAR(0.325f * 111320, m.node(0).dist, 50);
+  EXPECT_NEAR(0, m.node(0).dir, 0.001);   // north
+}
+
+TEST(MapView, HandlesTheDateLine) {
+  MapView m;
+  m.setPosition(true, 0, 179.99f, 0);
+  add(m, 1, 0, "A", 0, -179.99f);
+  EXPECT_NEAR(0.02f * 111320, m.node(0).dist, 20);
+  EXPECT_NEAR(1.5708f, m.node(0).dir, 0.001);   // east
+}
+
+TEST(MapView, CleansNames) {
+  char s[8];
+  MapView::cleanName(s, sizeof(s), " \xF0\x9F\x97\xBC  My  node 123");
+  EXPECT_STREQ("My node", s);
+  MapView m;
+  add(m, 0xAB, 0xCD, "\xF0\x9F\x97\xBC", 1, 1);
+  EXPECT_STREQ("ABCD", m.node(0).name);
+}
+
+TEST(MapView, HeadingNeedsMovement) {
+  MapView m;
+  float a;
+  m.setPosition(true, 40, -75, 0);
+  EXPECT_FALSE(m.getHeading(0, a));
+  m.setPosition(true, 40.0001f, -75, 1000);   // 11 m, could be noise
+  EXPECT_FALSE(m.getHeading(1000, a));
+  m.setPosition(true, 40, -74.999f, 2000);    // 85 m
+  ASSERT_TRUE(m.getHeading(2000, a));
+  EXPECT_NEAR(1.5708f, a, 0.001);
+  EXPECT_FALSE(m.getHeading(70000, a));       // too long ago
+}
+
+// Feeds steps and measurements like the real ones. GPS is off by up to 0.25 m/s in each direction
+struct Walk {
+  uint32_t t = 1000;
+  bool accel = true;
+  template <typename T> void go(T& m, float speed, float degrees, int seconds, bool shaking) {
+    for (int s = 0; s < seconds; s++) {
+      for (int i = 0; i < 12; i++, t += 83) {
+        const float step = shaking ? 200 * sinf(t * 0.0126f) : 0, noise = rand() % 33 - 16;
+        if (accel) m.onAccel(300, 200 + noise, 930 + step, t);
+      }
+      const float a = degrees / 57.2958f;
+      const float n = speed * cosf(a) + (rand() % 501 - 250) / 1000.0f, e = speed * sinf(a) + (rand() % 501 - 250) / 1000.0f;
+      t += 4;
+      m.onMotion(hypotf(n, e), atan2f(e, n) + (e < 0 ? 6.28319f : 0), t);
+    }
+  }
+};
+static float degreesOff(float radians, float degrees) { return fabsf(remainderf(radians * 57.2958f - degrees, 360)); }
+
+TEST(MapView, HeadingFollowsWalking) {
+  float a;
+  srand(3);
+  for (bool accel : { true, false }) {
+    float worst = 0;
+    for (int i = 0; i < 200; i++) {
+      MapView m;
+      Walk w;
+      w.accel = accel;
+      const float d = rand() % 360;
+      w.go(m, 0, 0, 20, false);
+      ASSERT_FALSE(m.getHeading(w.t, a));        // noise isn't a heading
+      w.go(m, 1.35f, d, 4, true);
+      ASSERT_TRUE(m.getHeading(w.t, a));
+      worst = fmaxf(worst, degreesOff(a, d));
+      w.go(m, 1.35f, d + 90, 4, true);           // around a corner
+      worst = fmaxf(worst, degreesOff(a = (m.getHeading(w.t, a), a), d + 90));
+      w.go(m, 1.35f, d + 270, 5, true);          // and back
+      worst = fmaxf(worst, degreesOff(a = (m.getHeading(w.t, a), a), d + 270));
+      EXPECT_TRUE(m.isHeadingSure());
+      w.go(m, 0, 0, 2, false);
+      m.getHeading(w.t, a);
+      const float before = a;
+      w.go(m, 0, 0, 40, false);                  // stays while we stand
+      ASSERT_TRUE(m.getHeading(w.t, a));
+      EXPECT_EQ(before, a);
+      EXPECT_TRUE(m.isHeadingSure());
+      w.go(m, 0, 0, 30, false);
+      EXPECT_FALSE(m.getHeading(w.t, a));
+    }
+    EXPECT_LT(worst, 25) << accel;
+  }
+}
+
+TEST(MapView, CompassMarksStraightAhead) {
+  static MapView m;
+  Walk w;
+  m.setPosition(true, 40, -75, w.t);
+  add(m, 1, 0, "a long name of a node", 40.02f, -75, false);
+  m.renderPage(w.t, 1000, 1, 5, true);
+  m.onKey(MapView::ENTER, w.t);
+  auto marked = [&]() {   // now and half a second later
+    int n = 0;
+    for (int t : { 0, 500 }) {
+      m.renderPage(w.t + t, 1000, 1, 5, true);
+      n += m.canvas().get(98, 12) && m.canvas().get(100, 12) && m.canvas().get(102, 12) && m.canvas().get(100, 14);
+    }
+    return n;
+  };
+  EXPECT_EQ(0, marked());
+  w.go(m, 1.35f, 90, 10, true);
+  EXPECT_EQ(2, marked());
+  w.go(m, 0, 0, 10, true);
+  EXPECT_EQ(1, marked());    // blinks
+}
+
+TEST(MapView, HeadingIsUnsureAfterTurningOnTheSpot) {
+  static MapView m;
+  float a;
+  Walk w;
+  add(m, 1, 0, "buddy", 40.02f, -75, false);
+  w.go(m, 1.35f, 90, 10, true);
+  EXPECT_TRUE(m.isHeadingSure());
+  w.go(m, 0, 0, 10, true);
+  EXPECT_TRUE(m.getHeading(w.t, a));
+  EXPECT_FALSE(m.isHeadingSure());
+  w.go(m, 1.35f, 180, 4, true);
+  EXPECT_TRUE(m.isHeadingSure());
+  // riding is smooth
+  w.go(m, 15, 270, 6, false);
+  ASSERT_TRUE(m.getHeading(w.t, a));
+  EXPECT_LT(degreesOff(a, 270), 5);
+  // positions only count if there's nothing better
+  m.setPosition(true, 40, -75, w.t);
+  m.setPosition(true, 40.001f, -75, w.t);
+  m.getHeading(w.t, a);
+  EXPECT_LT(degreesOff(a, 270), 5);
+  m.setPosition(true, 40.002f, -75, w.t + 6000);
+  m.getHeading(w.t + 6000, a);
+  EXPECT_LT(degreesOff(a, 0), 1);
+}
+
+TEST(MapView, BrowsesNodesAndSurvivesRemovedOnes) {
+  MapView m;
+  EXPECT_FALSE(m.onKey(MapView::NEXT, 0));    // changes the page
+  EXPECT_TRUE(m.onKey(MapView::ENTER, 0));    // nothing to show
+  EXPECT_FALSE(m.isBrowsing());
+
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "near", 40.01f, -75);
+  add(m, 2, 0, "far", 40.1f, -75);
+  EXPECT_TRUE(m.onKey(MapView::ENTER, 0));
+  EXPECT_STREQ("near", m.selected()->name);
+  EXPECT_TRUE(m.onKey(MapView::PREV, 0));
+  EXPECT_STREQ("far", m.selected()->name);
+  m.clearNodes();
+  m.renderPage(1000, 1000, 1, 5);
+  EXPECT_FALSE(m.isBrowsing());
+  EXPECT_FALSE(m.onKey(MapView::NEXT, 0));
+}
+
+TEST(MapView, ResolvesRepeatersFromOurEnd) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  add(m, 9, 0, "origin", 40.2f, -75, false);
+  add(m, 7, 1, "relay", 40.1f, -75);
+  add(m, 7, 2, "same hash, elsewhere", 39.8f, -75);
+  add(m, 7, 3, "same hash, no relay", 40.01f, -75, false);
+  const uint8_t source[4] = { 9, 0, 0, 0 }, path[1] = { 7 };
+  m.onPacket("Advert", source, path, 1, 1, 0);
+  EXPECT_EQ(3, m.lastWayLength());
+
+  // unknown repeaters are left out, and then there's no route
+  const uint8_t other[1] = { 8 };
+  m.onPacket("Data", NULL, other, 1, 1, 0);
+  EXPECT_EQ(1, m.lastWayLength());   // only us
+}
+
+TEST(MapView, OverviewShowsPacketsHopping) {
+  MapView quiet, m;
+  for (auto v : { &quiet, &m }) {
+    v->setPosition(true, 40, -75, 0);
+    add(*v, 7, 1, "relay", 40.05f, -75.05f);
+    add(*v, 9, 0, "origin", 39.95f, -75.1f);
+  }
+  auto differs = [&](uint32_t t, int x0, int x1) {   // from the same page without packets
+    quiet.renderPage(t, 1000, 1, 5);
+    m.renderPage(t, 1000, 1, 5);
+    for (int y = 0; y < MapCanvas::H; y++) {
+      for (int x = x0; x < x1; x++) {
+        if (quiet.canvas().get(x, y) != m.canvas().get(x, y)) return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_FALSE(differs(1000, 0, 128));
+
+  const uint8_t source[4] = { 9, 0, 0, 0 }, path[3] = { 7, 7, 7 }, unknown[3] = { 1, 2, 3 };
+  m.onPacket("Advert", source, path, 1, 1, 2000);
+  for (uint32_t t = 2000; t < 3300; t += 50) {
+    EXPECT_TRUE(differs(t, 0, 58)) << t;     // chain
+    EXPECT_TRUE(differs(t, 66, 128)) << t;   // map or radar
+  }
+  EXPECT_TRUE(differs(6000, 66, 128));   // its path stays
+  EXPECT_FALSE(differs(12000, 0, 58));
+
+  // without known positions, it still hops along the chain until it reaches us
+  m = quiet;
+  m.onPacket("Data", NULL, unknown, 3, 1, 13000);
+  for (uint32_t t = 13050; t < 14650; t += 50) {
+    EXPECT_TRUE(differs(t, 0, 58)) << t;
+    EXPECT_FALSE(differs(t, 66, 128)) << t;
+  }
+  EXPECT_TRUE(differs(14900, 66, 128));
+  EXPECT_FALSE(differs(24000, 0, 128));
+}
+
+// Version 2, with symbols and a close layer. The lake is in all layers
+struct NamedMap {
+  alignas(4) uint8_t data[512];
+  uint32_t size;
+
+  NamedMap() {
+    memset(data, 0, sizeof(data));
+    const int16_t c = 4000;
+    MapPack::Area a = { 40, -75, 8 / 111320.0f, 8 / 85275.0f, c, 16000, 80, 6, "Lake" };
+    MapPack::Feature f[6] = {
+      { MapPack::TOWER, 0, 0, 200, 30, 30, 30, 30 }, { MapPack::PLACE, 0, 0, 210, -10, -20, -10, -20 },
+      { MapPack::TRAIL_NAME, 0, 0, 9999, 20, 20, 20, 20 },   // damaged
+      { MapPack::WATER, MapPack::FINE, 1, 220, -50, -50, 50, 50 }, { MapPack::WATER, MapPack::COARSE, 1, 220, -50, -50, 50, 50 },
+      { MapPack::TRAIL, MapPack::CLOSE, 1, 220, -50, -50, 50, 50 },
+    };
+    const int16_t start[3] = { -50, -50, 4 };
+    const int8_t steps[8] = { 100, 0, 0, 100, -100, 0, 0, -100 };
+    memcpy(data + 32, &a, sizeof(a));
+    memcpy(data + 80, f, sizeof(f));
+    strcpy((char*)data + 200, "Old Tower");
+    strcpy((char*)data + 210, "Village");
+    memcpy(data + 220, start, 6);
+    memcpy(data + 226, steps, 8);
+    size = 234;
+    const uint16_t info[3] = { 2, 1, 1000 };
+    memcpy(data, "MCM1", 4);
+    memcpy(data + 4, &size, 4);
+    memcpy(data + 12, info, 6);
+    uint32_t crc = crc32(data + 12, size - 12);
+    memcpy(data + 8, &crc, 4);
+  }
+};
+
+TEST(MapPack, ReadsSymbols) {
+  NamedMap map;
+  MapPack pack;
+  ASSERT_TRUE(pack.open(map.data, sizeof(map.data)));
+  EXPECT_EQ(1000, pack.halfClose());
+  auto f = pack.features(pack.area(0));
+  EXPECT_STREQ("Old Tower", pack.name(f));
+  EXPECT_STREQ("Village", pack.name(f + 1));
+  EXPECT_STREQ("", pack.name(f + 2));
+
+  TestMap old;   // version 1
+  ASSERT_TRUE(pack.open(old.data, sizeof(old.data)));
+  EXPECT_EQ(0, pack.halfClose());
+}
+
+TEST(MapView, HasFourZoomLevels) {
+  NamedMap map;
+  MapView m;
+  ASSERT_TRUE(m.openMap(map.data, sizeof(map.data)));
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "near", 40.02f, -75);
+  add(m, 2, 0, "far", 40.1f, -75);
+  uint32_t t = 1000;
+  auto settle = [&] { for (int i = 0; i < 60; i++) m.renderPage(t += 50, 1000, 1, 5); };
+
+  settle();
+  EXPECT_FALSE(m.isBrowsing());
+  EXPECT_EQ(0, m.numLabels());   // names only when zoomed in
+
+  auto press = [&](MapView::Key k) { EXPECT_TRUE(m.onKey(k, t)); settle(); };
+  // around us
+  for (int level = 1; level <= 3; level++) {
+    press(MapView::ENTER);
+    EXPECT_TRUE(m.isAtMe());
+    EXPECT_EQ(level, m.zoomLevel());
+  }
+  EXPECT_TRUE(m.isClose());
+  EXPECT_EQ(2, m.numLabels());
+  press(MapView::ENTER);
+  EXPECT_FALSE(m.isBrowsing());
+  EXPECT_EQ(0, m.numLabels());
+
+  // the same for a node, then from us to it, again and again
+  press(MapView::ENTER);
+  press(MapView::NEXT);
+  for (int i = 0; i < 3; i++) {
+    for (int level = 1; level <= 4; level++) {
+      ASSERT_TRUE(m.selected());
+      EXPECT_STREQ("near", m.selected()->name);
+      EXPECT_EQ(level, m.zoomLevel());
+      press(MapView::ENTER);
+    }
+    EXPECT_FALSE(m.isBrowsing());
+    press(MapView::ENTER);
+  }
+
+  // other nodes at the same level
+  press(MapView::ENTER);
+  press(MapView::ENTER);
+  press(MapView::NEXT);
+  ASSERT_TRUE(m.selected());
+  EXPECT_STREQ("far", m.selected()->name);
+  EXPECT_TRUE(m.isClose());
+  press(MapView::NEXT);
+  EXPECT_TRUE(m.isAtMe());
+  EXPECT_TRUE(m.isClose());
+  press(MapView::PREV);
+  press(MapView::ENTER);
+  EXPECT_EQ(4, m.zoomLevel());
+  EXPECT_TRUE(m.canvas().get(94, 36) && !m.canvas().get(94, 34) && m.canvas().get(94, 33));   // we're in the middle, with a ring
+  press(MapView::NEXT);
+  EXPECT_TRUE(m.isAtMe());
+  press(MapView::PREV);
+  EXPECT_EQ(4, m.zoomLevel());
+  press(MapView::ENTER);
+  EXPECT_FALSE(m.isBrowsing());
+
+  // the way to this one fills the overview already, so there's nothing in between
+  press(MapView::ENTER);
+  ASSERT_TRUE(m.selected());
+  EXPECT_STREQ("far", m.selected()->name);
+  EXPECT_EQ(2, m.zoomLevel());
+  press(MapView::ENTER);
+  EXPECT_EQ(3, m.zoomLevel());
+  press(MapView::ENTER);
+  EXPECT_EQ(4, m.zoomLevel());
+  press(MapView::ENTER);
+  EXPECT_FALSE(m.isBrowsing());
+
+  // sleeping or the idle show don't change anything, at any level
+  for (int i = 0; i < 5; i++) {
+    settle();
+    const int level = m.zoomLevel();
+    for (bool idle : { false, true }) {
+      if (level == 0) EXPECT_STREQ("far", m.pickedNode()->name); else EXPECT_STREQ("far", m.selected()->name);
+      if (idle) {
+        for (int k = 0; k < 400; k++) m.renderIdle(t += 50, 1000, "12:34", "Mon", false);
+        m.leaveIdle();
+      } else {
+        t += 600000;
+      }
+      m.renderPage(t += 50, 1000, 1, 5);
+      EXPECT_EQ(level, m.zoomLevel());
+      const float x = m.cameraScale();
+      settle();
+      EXPECT_EQ(x, m.cameraScale());   // right away, without flying there
+    }
+    press(MapView::ENTER);
+  }
+  while (m.isBrowsing()) press(MapView::ENTER);
+
+  // coming back from another page starts with us
+  EXPECT_FALSE(m.onKey(MapView::NEXT, t));
+  settle();
+  press(MapView::ENTER);
+  EXPECT_TRUE(m.isAtMe());
+  while (m.isBrowsing()) press(MapView::ENTER);
+
+  // without a map there, a node has no close-up, only the one of us
+  add(m, 3, 0, "elsewhere", 50, 10);
+  press(MapView::ENTER);
+  press(MapView::PREV);
+  EXPECT_STREQ("elsewhere", m.selected()->name);
+  press(MapView::ENTER);
+  EXPECT_EQ(4, m.zoomLevel());
+  press(MapView::ENTER);
+  EXPECT_FALSE(m.isBrowsing());
+
+  // losing the position leaves the view of where we are
+  press(MapView::ENTER);
+  press(MapView::NEXT);
+  EXPECT_TRUE(m.isAtMe());
+  m.setPosition(false, 0, 0, t);
+  settle();
+  EXPECT_FALSE(m.isBrowsing());
+}
+
+TEST(MapView, EstimatesReach) {
+  static MapView m;
+  EXPECT_EQ(0, m.clearRange());
+  m.setRadio(22, 910.525f, 62.5f, 7);
+  const float likely = m.likelyRange(), clear = m.clearRange();
+  EXPECT_GT(likely, 1500); EXPECT_LT(likely, 6000);
+  EXPECT_GT(clear, 8000);  EXPECT_LT(clear, 25000);
+
+  m.setRadio(10, 910.525f, 62.5f, 7);   // less power
+  EXPECT_LT(m.likelyRange(), likely * 0.6f);
+  EXPECT_LT(m.clearRange(), clear * 0.6f);
+  m.setRadio(22, 910.525f, 250, 7);     // wider
+  EXPECT_LT(m.likelyRange(), likely);
+  m.setRadio(22, 910.525f, 62.5f, 10);  // slower
+  EXPECT_GT(m.likelyRange(), likely);
+  for (int p = -9; p <= 30; p++) for (int sf = 5; sf <= 12; sf++) for (float f : { 150.0f, 433.0f, 868.0f, 2500.0f }) {
+    m.setRadio(p, f, 7.8f, sf);
+    ASSERT_TRUE(std::isfinite(m.likelyRange()) && m.likelyRange() > 0 && m.likelyRange() <= m.clearRange());
+  }
+  m.setRadio(22, 0, 0, 0);
+  EXPECT_EQ(0, m.clearRange());
+
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "a", 40.01f, -75);
+  add(m, 2, 0, "b", 40.09f, -75);
+  add(m, 3, 0, "c", 41, -75);
+  m.setRadio(22, 910.525f, 62.5f, 7);
+  EXPECT_EQ(1, m.countReach(true));
+  EXPECT_EQ(2, m.countReach(false));
+}
+
+// Nodes around us, all received with the given signal compared to what's usual for their distance
+static void hear(MapView& m, int count, float better, int packets = 1) {
+  m.setRadio(22, 910.525f, 62.5f, 7);
+  m.setPosition(true, 40, -75, 0);
+  m.clearNodes();
+  for (int i = 0; i < count; i++) add(m, i + 1, 0, "n", 40 + 0.01f * (i + 1), -75);
+  for (int i = 0; i < count * packets; i++) {
+    const uint8_t path[2] = { 99, (uint8_t)(i % count + 1) };   // the second repeater is the one we hear
+    const float km = 1.113f * (i % count + 1);
+    m.onPacket("Data", NULL, path, 2, 1, i, 22 + 3 - (122.6f + 38.35f * log10f(km)) + better, 12);
+  }
+}
+
+TEST(MapView, LearnsReachFromNodesItHears) {
+  static MapView usual, better, worse, few, m;
+  hear(usual, 8, 0);
+  EXPECT_EQ(8, usual.numHeard());
+  EXPECT_NEAR(3500, usual.likelyRange(), 500);   // like the model
+  hear(better, 8, 10, 3);
+  EXPECT_EQ(8, better.numHeard());
+  EXPECT_GT(better.likelyRange(), usual.likelyRange() * 1.4f);
+  hear(worse, 8, -10);
+  EXPECT_LT(worse.likelyRange(), usual.likelyRange() * 0.7f);
+  hear(few, 1, 10);   // counts less
+  EXPECT_GT(few.likelyRange(), usual.likelyRange());
+  EXPECT_LT(few.likelyRange(), better.likelyRange());
+
+  // ambiguous, too good to be true, or received from someone else: nothing to learn
+  m.setRadio(22, 910.525f, 62.5f, 7);
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "a", 40.05f, -75);
+  add(m, 1, 1, "same hash", 40.06f, -75);
+  add(m, 2, 0, "b", 40.3f, -75);
+  add(m, 3, 0, "chat", 40.02f, -75, false);
+  const uint8_t p1[1] = { 1 }, p2[1] = { 2 }, p3[1] = { 3 }, chat[4] = { 3, 0, 0, 0 };
+  m.onPacket("Data", NULL, p1, 1, 1, 1, -90, 10);
+  m.onPacket("Data", NULL, p2, 1, 1, 1, -30, 10);
+  m.onPacket("Data", NULL, p3, 1, 1, 1, -90, 10);
+  m.onPacket("Data", NULL, NULL, 0, 1, 1, -90, 10);
+  m.onPacket("Advert", chat, p2, 1, 1, 1);
+  EXPECT_EQ(0, m.numHeard());
+  m.onPacket("Advert", chat, NULL, 0, 1, 1, -90, 10);
+  EXPECT_EQ(1, m.numHeard());
+
+  // a far one with a good signal is in reach, but not with little power
+  EXPECT_LT(m.clearRange(), 30000);
+  m.onPacket("Data", NULL, p2, 1, 1, 1, -100, 8);
+  EXPECT_NEAR(33400, m.clearRange(), 200);
+  const int before = m.countReach(true);
+  m.setRadio(-9, 910.525f, 62.5f, 7);
+  EXPECT_LT(m.clearRange(), 30000);
+  EXPECT_LT(m.countReach(true), before);
+
+  // more nodes than it remembers
+  static MapView many;
+  hear(many, 60, 0, 4);
+  EXPECT_EQ(24, many.numHeard());
+  EXPECT_TRUE(std::isfinite(many.likelyRange()) && many.likelyRange() > 0);
+}
+
+TEST(MapView, TellsOurSignalAtNodes) {
+  static MapView m;
+  bool known = true;
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "a", 40.02f, -75);
+  add(m, 2, 0, "b", 40.04f, -75);
+  add(m, 3, 0, "next door", 40.0001f, -75);
+  add(m, 4, 0, "twin", 40.05f, -75);
+  add(m, 4, 1, "twin", 40.06f, -75);
+  auto node = [&](uint8_t k) { const uint8_t key[4] = { k, 0, 0, 0 }; return m.findNode(key); };
+  EXPECT_EQ(0, m.signalAt(*node(1), known));   // no radio settings yet
+  m.setRadio(22, 910.525f, 62.5f, 7);
+
+  // from the distance
+  const float a = m.signalAt(*node(1), known), b = m.signalAt(*node(2), known);
+  EXPECT_FALSE(known);
+  EXPECT_NEAR(22 + 3 - (122.6f + 38.35f * log10f(2.226f)), a, 1);
+  EXPECT_NEAR(38.35f * log10f(2), a - b, 0.5f);
+  const float near = m.signalAt(*node(3), known);
+  EXPECT_LT(near, 0);
+  EXPECT_GT(near, -50);
+
+  // as strong as what we get from it, but with our power
+  const uint8_t p1[1] = { 1 }, p3[1] = { 3 }, p4[1] = { 4 };
+  m.onPacket("Data", NULL, p1, 1, 1, 1, -100, 10);
+  EXPECT_NEAR(-100.4f, m.signalAt(*node(1), known), 0.2f);
+  EXPECT_TRUE(known);
+  m.setRadio(12, 910.525f, 62.5f, 7);
+  EXPECT_NEAR(-110.4f, m.signalAt(*node(1), known), 0.2f);
+  m.setRadio(22, 910.525f, 62.5f, 7);
+  m.signalAt(*node(2), known);
+  EXPECT_FALSE(known);
+
+  // it told us, that's better than what we receive
+  m.onHeardUs(p1, 1, -4, 2);
+  EXPECT_NEAR(-124, m.signalAt(*node(1), known), 0.2f);
+  EXPECT_TRUE(known);
+  m.onPacket("Data", NULL, p1, 1, 1, 3, -90, 10);
+  EXPECT_NEAR(-124, m.signalAt(*node(1), known), 0.2f);
+  EXPECT_EQ(1, m.signalBars(-124));
+  EXPECT_EQ(0, m.signalBars(-132));
+  EXPECT_EQ(4, m.signalBars(-100));
+
+  // next door: known, but nothing to learn from for others
+  const float likely = m.likelyRange();
+  m.onPacket("Data", NULL, p3, 1, 1, 4, -50, 12);
+  EXPECT_NEAR(-50.3f, m.signalAt(*node(3), known), 0.2f);
+  EXPECT_TRUE(known);
+  EXPECT_EQ(likely, m.likelyRange());
+
+  // could be either
+  const int heard = m.numHeard();
+  m.onHeardUs(p4, 1, 5, 5);
+  EXPECT_EQ(heard, m.numHeard());
+
+  // after moving away it's a guess again, and weaker
+  m.setPosition(true, 39.95f, -75, 10);
+  m.clearNodes();
+  add(m, 1, 0, "a", 40.02f, -75);
+  EXPECT_LT(m.signalAt(*node(1), known), -130);
+  EXPECT_FALSE(known);
+}
+
+TEST(MapView, PacketsCanHideATrace) {
+  static MapView m, other;
+  const uint8_t one[1] = { 1 }, snrs[1] = { 30 };
+  for (MapView* v : { &m, &other }) {
+    v->setPosition(true, 40, -75, 0);
+    add(*v, 1, 0, "a", 40.02f, -75);
+  }
+  auto same = [&](uint32_t t, bool radar) {
+    m.renderPage(t, 1000, 1, 5, radar); other.renderPage(t, 1000, 1, 5, radar);
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 128; x++) if (m.canvas().get(x, y) != other.canvas().get(x, y)) return false;
+    return true;
+  };
+  for (bool radar : { false, true }) {
+    const uint32_t t = radar ? 100000 : 1000;
+    for (int i = 0; i < 100; i++) same(t + i * 50, radar);
+    EXPECT_TRUE(same(t + 5000, radar));
+    m.onTraceSent(one, 1, 1, 3000, t + 5000);
+    m.onTraceAnswer(one, 1, 1, snrs, -100, 5, t + 6000);
+    EXPECT_FALSE(same(t + 9000, radar));     // on the map and the radar
+    EXPECT_TRUE(m.isTraceShown());
+    m.hideTrace(true);
+    EXPECT_FALSE(m.isTraceShown());
+    for (int i = 0; i < 100; i++) same(t + 9000 + i * 50, radar);
+    EXPECT_TRUE(same(t + 14000, radar));
+    m.hideTrace(false);
+    EXPECT_FALSE(same(t + 15000, radar));
+    EXPECT_TRUE(m.onKey(MapView::NEXT, t + 15000));
+    EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+  }
+}
+
+TEST(MapView, TraceStaysUntilDismissed) {
+  static MapView m;
+  uint32_t t = 1000;
+  auto run = [&](uint32_t time) { for (uint32_t end = t + time; t < end; t += 50) m.renderPage(t, 1000, 1, 5); };
+  auto tap = [&](MapView::Key k) { return m.onKey(k, t); };
+  m.setRadio(22, 910.525f, 62.5f, 7);
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "a", 40.02f, -75);
+  add(m, 2, 0, "b", 40.05f, -75.02f);
+  const uint8_t one[1] = { 1 }, more[3] = { 1, 2, 9 }, snrs[3] = { 30, (uint8_t)-20, 8 };
+  run(2000);
+  tap(MapView::ENTER);
+  const int level = m.zoomLevel();
+
+  // answered
+  m.onTraceSent(one, 1, 1, 3000, t);
+  run(1000);
+  EXPECT_EQ(MapView::WAITING, m.traceState());
+  m.onTraceAnswer(one, 1, 1, snrs, -100, 5, t);
+  run(100000);
+  EXPECT_EQ(MapView::ANSWERED, m.traceState());
+  for (int i = 0; i < 100; i++) m.renderIdle(t += 50, 1000, "12:34", "Mon", false);
+  m.leaveIdle();
+  t += 3600000;   // asleep
+  run(100);
+  EXPECT_EQ(MapView::ANSWERED, m.traceState());
+  EXPECT_TRUE(tap(MapView::NEXT));   // only closes it
+  EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+  EXPECT_EQ(level, m.zoomLevel());
+  const uint8_t key[4] = { 1, 0, 0, 0 };
+  bool known;
+  EXPECT_NEAR(-120 + 7.5f, m.signalAt(*m.findNode(key), known), 0.3f);
+  EXPECT_TRUE(known);
+
+  // no answer: goes away by itself, but a late answer still shows
+  m.onTraceSent(more, 1, 3, 3000, t);
+  m.addTraceName(key, "not this");
+  run(3200);
+  EXPECT_EQ(MapView::FAILED, m.traceState());
+  run(3500);
+  EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+  m.onTraceAnswer(more, 1, 3, snrs, -100, 5, t);
+  EXPECT_EQ(MapView::ANSWERED, m.traceState());
+  run(10000);
+  EXPECT_TRUE(tap(MapView::ENTER));
+  EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+  EXPECT_EQ(level, m.zoomLevel());
+
+  // dismissed before the answer
+  m.onTraceSent(one, 1, 1, 3000, t);
+  run(500);
+  EXPECT_TRUE(tap(MapView::ENTER));
+  m.onTraceAnswer(one, 1, 1, snrs, -100, 5, t);
+  EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+
+  // seen much later
+  m.onTraceSent(one, 1, 1, 3000, t);
+  t += 600000;
+  run(50);
+  EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+
+  // long ones, unknown repeaters, all hash sizes, without a position
+  static uint8_t path[64 * 8], many[64];
+  for (int i = 0; i < 64 * 8; i++) path[i] = i % 5;
+  for (bool pos : { true, false }) {
+    m.setPosition(pos, 40, -75, t);
+    for (int size = 1; size <= 8; size *= 2) {
+      m.onTraceSent(path, size, 64, 1000, t);
+      run(500);
+      m.onTraceAnswer(path, size, 64, many, -100, 5, t);
+      run(60000);
+      EXPECT_EQ(MapView::ANSWERED, m.traceState());
+      m.onTraceSent(path, size, 7, 1000, t);
+      run(4000);
+      EXPECT_EQ(MapView::FAILED, m.traceState());
+    }
+  }
+}
+
+// Roads around 40 N, 75 W: one 1600 m to the east, and from its end one 800 m to the north. A river from west to east at
+// 400 m, which the second road crosses. In steps of 8 m
+struct RoadMap {
+  alignas(4) uint8_t data[512];
+  RoadMap(bool bridge = true) {
+    memset(data, 0, sizeof(data));
+    const uint16_t info[3] = { 2, 1, 1500 };
+    memcpy(data + 12, info, 6);
+    MapPack::Area a = { 40, -75, 8 / 111320.0f, 8 / 85275.0f, 4000, 16000, 80, 2, "Roads" };
+    MapPack::Feature water = { MapPack::WATER, MapPack::CLOSE, 1, 112, -400, 50, 400, 55 };
+    MapPack::Feature road = { MapPack::ROAD, MapPack::CLOSE, 1, 160, 0, 0, 200, 100 };
+    memcpy(data + 32, &a, 48);
+    memcpy(data + 80, &water, 16);
+    memcpy(data + 96, &road, 16);
+    const int16_t w[3] = { -400, 50, 18 };
+    memcpy(data + 112, w, 6);
+    int8_t* d = (int8_t*)data + 118;
+    for (int i = 0; i < 8; i++) { *d++ = 100; *d++ = 0; }
+    *d++ = 0; *d++ = 5;
+    for (int i = 0; i < 8; i++) { *d++ = -100; *d++ = 0; }
+    *d++ = 0; *d++ = -5;
+    ((MapPack::Feature*)(data + 96))->data = 156;
+    const int16_t r[3] = { 0, 0, (int16_t)(bridge ? 3 : 2) };
+    memcpy(data + 156, r, 6);
+    const int8_t s[6] = { 100, 0, 100, 0, 0, 100 };
+    memcpy(data + 162, s, 6);
+    const uint32_t size = 168;
+    memcpy(data, "MCM1", 4);
+    memcpy(data + 4, &size, 4);
+    const uint32_t crc = crc32(data + 12, size - 12);
+    memcpy(data + 8, &crc, 4);
+  }
+};
+static const float STEP_LAT = 8 / 111320.0f, STEP_LON = 8 / 85275.0f;
+
+TEST(MapRoute, FollowsRoadsAndBridges) {
+  static RoadMap map, no_bridge(false);
+  MapPack pack, pack2;
+  ASSERT_TRUE(pack.open(map.data, sizeof(map.data)));
+  ASSERT_TRUE(pack2.open(no_bridge.data, sizeof(no_bridge.data)));
+  static MapRoute r;
+  const float lat = 40 + 100 * STEP_LAT, lon = -75 + 200 * STEP_LON;
+  ASSERT_TRUE(r.find(pack, 40, -75, lat, lon));
+  EXPECT_LE(r.len, 6);
+  MapRoute::Guide g = r.guide(40, -75);
+  EXPECT_NEAR(2400, g.left, 60);
+  EXPECT_NEAR(1.5708f, g.ahead, 0.15f);   // to the east
+  EXPECT_EQ(-1, g.turn);
+  EXPECT_NEAR(1600, g.turn_in, 60);
+  g = r.guide(40.0002f, -75 + 100 * STEP_LON);   // half of the first road, a bit beside it
+  EXPECT_NEAR(1600, g.left, 60);
+  EXPECT_NEAR(800, g.turn_in, 60);
+  EXPECT_NEAR(22, g.off, 12);
+  g = r.guide(40 + 60 * STEP_LAT, lon);
+  EXPECT_NEAR(0, g.ahead, 0.15f);
+  EXPECT_EQ(0, g.turn);
+  g = r.guide(lat, lon);
+  EXPECT_NEAR(0, g.left, 15);
+
+  EXPECT_FALSE(r.find(pack2, 40, -75, lat, lon));   // the river is wider than the map that's searched
+  EXPECT_EQ(0, r.len);
+  EXPECT_FALSE(r.find(pack, 40 - 300 * STEP_LAT, -75, 40 - 300 * STEP_LAT, lon));   // no roads there
+  EXPECT_FALSE(r.find(pack, 40, -75, 41, -75));     // too far
+  EXPECT_FALSE(r.find(pack, 50, 8, 50.01f, 8));     // elsewhere
+  EXPECT_FALSE(r.find(pack, 40, -75, 40, -75));
+}
+
+TEST(MapRoute, SurvivesAnyMap) {
+  static RoadMap map;
+  static MapRoute r;
+  srand(5);
+  for (int i = 0; i < 300; i++) {
+    static RoadMap broken;
+    broken = map;
+    for (int k = 0; k < 6; k++) broken.data[80 + rand() % 90] = rand();
+    const uint32_t crc = crc32(broken.data + 12, 168 - 12);
+    memcpy(broken.data + 8, &crc, 4);
+    MapPack pack;
+    if (!pack.open(broken.data, sizeof(broken.data))) continue;
+    if (r.find(pack, 40, -75, 40 + (rand() % 200 - 100) * STEP_LAT, -75 + (rand() % 400 - 200) * STEP_LON)) {
+      EXPECT_GE(r.len, 2);
+      EXPECT_TRUE(std::isfinite(r.guide(40, -75).left));
+    }
+  }
+}
+
+TEST(MapView, ShowsTheWayToANode) {
+  static RoadMap map;
+  static MapView m;
+  ASSERT_TRUE(m.openMap(map.data, sizeof(map.data)));
+  uint32_t t = 1000;
+  auto run = [&](uint32_t time) { for (uint32_t end = t + time; t < end; t += 50) m.renderPage(t, 1000, 1, 5); };
+  const float lat = 40 + 100 * STEP_LAT, lon = -75 + 200 * STEP_LON;
+  auto nodes = [&]() { m.clearNodes(); add(m, 1, 0, "buddy", lat, lon, false); };
+  m.setPosition(true, 40, -75, t);
+  nodes();
+  run(1000);
+  m.onKey(MapView::ENTER, t);
+  run(500);
+  m.onKey(MapView::NEXT, t);
+  EXPECT_EQ(0, m.getRoute().len);
+  run(2000);
+  ASSERT_STREQ("buddy", m.selected()->name);
+  EXPECT_GT(m.getRoute().len, 1);
+  // walk there
+  for (int i = 0; i <= 300; i += 5) {
+    m.setPosition(true, 40 + (i > 200 ? i - 200 : 0) * STEP_LAT, -75 + (i > 200 ? 200 : i) * STEP_LON, t);
+    nodes();
+    run(1000);
+    EXPECT_GT(m.getRoute().len + (i > 290), 1);
+  }
+  // it's not where the map is anymore
+  m.setPosition(true, 10, 10, t);
+  nodes();
+  run(20000);
+  EXPECT_EQ(0, m.getRoute().len);
+}
+
+TEST(MapView, RadarPage) {
+  static RoadMap map;
+  static MapView m;
+  EXPECT_FALSE(m.hasMapHere());
+  ASSERT_TRUE(m.openMap(map.data, sizeof(map.data)));
+  EXPECT_TRUE(m.hasMapHere());   // we don't know where we are
+  uint32_t t = 1000;
+  auto run = [&](uint32_t time) { for (uint32_t end = t + time; t < end; t += 50) m.renderPage(t, 1000, 1, 5, true); };
+  run(1000);
+  EXPECT_TRUE(m.onKey(MapView::ENTER, t));   // nothing to aim at without a position
+  EXPECT_FALSE(m.isBrowsing());
+  m.setPosition(true, 50, 8, t);
+  EXPECT_FALSE(m.hasMapHere());
+  m.setPosition(true, 40, -75, t);
+  EXPECT_TRUE(m.hasMapHere());
+  add(m, 1, 0, "repeater", 40.001f, -75);
+  add(m, 2, 0, "buddy", 40.01f, -75, false);
+  const uint8_t key[4] = { 3, 0, 0, 0 };
+  m.addNode(key, "favorite", 40.02f, -75, 1000, true, true);
+  // favorites, others, repeaters
+  m.onKey(MapView::ENTER, t);
+  run(1000);
+  for (const char* name : { "favorite", "buddy", "repeater", "favorite" }) {
+    ASSERT_TRUE(m.selected());
+    EXPECT_STREQ(name, m.selected()->name);
+    EXPECT_TRUE(m.onKey(MapView::NEXT, t));
+    run(12500);
+  }
+  m.onKey(MapView::PREV, t);
+  EXPECT_STREQ("favorite", m.selected()->name);
+  EXPECT_TRUE(m.onKey(MapView::ENTER, t));   // two levels
+  EXPECT_FALSE(m.isBrowsing());
+  run(500);
+  EXPECT_FALSE(m.onKey(MapView::NEXT, t));   // changes the page
+}
+
+TEST(MapView, PathsOfPacketsStay) {
+  static MapView with, without;
+  static RoadMap map;
+  for (MapView* m : { &with, &without }) {
+    ASSERT_TRUE(m->openMap(map.data, sizeof(map.data)));
+    m->setPosition(true, 40, -75, 0);
+    add(*m, 1, 0, "a", 40.05f, -75);
+    add(*m, 2, 0, "b", 40.05f, -75.08f);
+  }
+  const uint8_t path[2] = { 2, 1 };
+  with.onPacket("Data", NULL, path, 2, 1, 5000);
+  auto diff = [&](uint32_t t) {
+    with.renderPage(t - 50, 1000, 1, 5); without.renderPage(t - 50, 1000, 1, 5);
+    with.renderPage(t, 1000, 1, 5); without.renderPage(t, 1000, 1, 5);
+    int n = 0;
+    for (int y = 0; y < 64; y++) for (int x = 60; x < 128; x++) n += with.canvas().get(x, y) && !without.canvas().get(x, y);
+    return n;
+  };
+  diff(3000);   // the view moves at first
+  diff(4900);
+  const int fresh = diff(9000), later = diff(16000), old = diff(100000);
+  EXPECT_GT(fresh, later);
+  EXPECT_GT(later, old);
+  EXPECT_GT(old, 3);
+  EXPECT_EQ(0, diff(900000));
+}
+
+TEST(MapView, RadarShowsPacketsLive) {
+  static MapView with, without;
+  for (MapView* m : { &with, &without }) {
+    m->setPosition(true, 40, -75, 0);
+    add(*m, 1, 0, "a", 40.05f, -75);
+    add(*m, 2, 0, "b", 40.05f, -75.08f);
+  }
+  auto diff = [&](uint32_t t) {   // on the radar, right of the text
+    with.renderPage(t, 1000, 1, 5, true); without.renderPage(t, 1000, 1, 5, true);
+    int n = 0;
+    for (int y = 0; y < 64; y++) for (int x = 66; x < 128; x++) n += with.canvas().get(x, y) != without.canvas().get(x, y);
+    return n;
+  };
+  for (uint32_t t = 1000; t < 5000; t += 50) EXPECT_EQ(0, diff(t));
+  const uint8_t path[2] = { 2, 1 };
+  with.onPacket("Data", NULL, path, 2, 1, 5000);
+  for (uint32_t t = 5050; t < 9000; t += 50) EXPECT_GT(diff(t), 3) << t;   // hops, then its path stays
+  EXPECT_GT(diff(60000), 3);
+}
+
+TEST(MapView, HighlightsAndKeepsFavorites) {
+  static MapView plain, star;
+  for (MapView* m : { &plain, &star }) {
+    m->setPosition(true, 40, -75, 0);
+    const uint8_t key[4] = { 1, 0, 0, 0 };
+    m->addNode(key, "friend", 40.05f, -75, 1000, false, m == &star);
+    for (int i = 0; i < 40; i++) m->renderPage(1000 + i * 50, 1000, 1, 5);
+  }
+  EXPECT_NE(0, memcmp(plain.canvas().rows, star.canvas().rows, sizeof(plain.canvas().rows)));
+
+  static MapView m;   // the favorite is the farthest, and comes first, in the middle or last
+  for (int at : { 0, 60, 199 }) {
+    m.setPosition(true, 40, -75, 0);
+    m.clearNodes();
+    for (int i = 0; i < 200; i++) {
+      const uint8_t key[4] = { (uint8_t)i, 7, 0, 0 };
+      m.addNode(key, i == at ? "friend" : "other", i == at ? 45 : 40.01f + (i * 37 % 200) * 0.001f, -75, 1000, false, i == at);
+    }
+    ASSERT_TRUE(m.onKey(MapView::ENTER, 0));
+    ASSERT_TRUE(m.onKey(MapView::PREV, 0));   // from the closest to the farthest
+    EXPECT_STREQ("friend", m.selected()->name);
+    ASSERT_TRUE(m.onKey(MapView::PREV, 0));   // the others are the closest ones
+    EXPECT_LT(m.selected()->lat, 40.11f);
+    m.leave();
+  }
+
+  m.clearNodes();   // nothing but favorites
+  for (int i = 0; i < 200; i++) {
+    const uint8_t key[4] = { (uint8_t)i, 7, 0, 0 };
+    m.addNode(key, "f", 41 - i * 0.001f, -75, 1000, false, true);
+  }
+  ASSERT_TRUE(m.onKey(MapView::ENTER, 0));
+  EXPECT_NEAR(40.801f, m.selected()->lat, 0.0005f);
+}
+
+TEST(MapView, RendersAnythingWithoutFailing) {
+  NamedMap map;
+  for (int variant = 0; variant < 8; variant++) {
+    MapView m;
+    if (variant & 1) m.openMap(map.data, sizeof(map.data));
+    if (variant & 2) m.setPosition(true, 40, -75, 0);
+    if (variant & 4) {
+      for (int i = 0; i < 60; i++) add(m, i, 0, "A node with quite a long name", 40 + i % 7 * 0.01f, -75 + i % 11 * 0.02f);
+    }
+    int lit = 0;
+    for (uint32_t t = 0; t < 200000; t += 170) {
+      const uint8_t path[64] = { (uint8_t)(t % 60), 3, 7, 200 };
+      if (t % 1700 == 0) m.onPacket("Channel message", t % 3400 ? path : NULL, path, t / 1700 % 64, 1, t);
+      m.renderIdle(t, 1000 + t / 1000, t % 2 ? "" : "12:34", "Mon 21 Dec", t > 100000);
+      lit += count(m.canvas()) > 0;
+    }
+    EXPECT_GT(lit, 1000);
+    m.leaveIdle();
+    for (uint32_t t = 200000; t < 300000; t += 90) {
+      if (t % 2700 == 0) m.onKey(t % 5400 ? MapView::ENTER : MapView::NEXT, t);
+      m.renderPage(t, 1200, 1, 9);
+    }
+    EXPECT_GT(count(m.canvas()), 0);
+  }
+}
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

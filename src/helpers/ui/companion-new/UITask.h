@@ -51,6 +51,16 @@ struct DiscoveredNode {
 };
 #endif
 
+// Map page and idle show, for monochrome displays of 128 x 64 pixels. Needs MAP_FLASH_ADDR and MAP_FLASH_SIZE,
+// an area of the flash that isn't used by the firmware
+#ifndef UI_MAP_PAGE
+  #define UI_MAP_PAGE  0
+#endif
+
+#if UI_MAP_PAGE
+class MapView;
+#endif
+
 class UITask : public AbstractUITask {
   DisplayDriver* _display;
   SensorManager* _sensors;
@@ -92,6 +102,33 @@ class UITask : public AbstractUITask {
   UIScreen* home;
   UIScreen* msg_preview;
   UIScreen* curr;
+#if UI_MAP_PAGE
+  MapView* map_view;
+  UIScreen* idle;
+  UIScreen* before_idle;
+  // The map lights up by itself for a while, and then it's as before
+  unsigned long _peek_until = 0;      // 0 = it doesn't
+  unsigned long _peek_start = 0;
+  bool _peek_trace = false;           // it's for a ping or trace
+  UIScreen* _peek_back;
+  int _peek_page = 0;
+  unsigned long _preview_at = 0;      // when to show the text of a message, after its way on the map. 0 = there's none
+  bool _preview_over_map = false;     // back to the map after that
+  unsigned long _last_lit = 0;        // when the screen was last on
+  unsigned long _next_map_update = 0;
+  uint32_t _trace_tag = 0;   // of the last trace that the app started
+  bool _trace_sent = false;
+
+  unsigned long _last_motion = 0, _next_accel = 0;
+  void updateMap();
+  void updateHeading();
+  bool isLowForIdle();
+  bool isWatchingMap();
+  void idleLoop();
+  void peekMap(unsigned long duration_millis, bool for_trace = false);
+  void endPeek();
+  bool showMessageOnMap();
+#endif
 
   void userLedHandler();
 
@@ -119,6 +156,14 @@ public:
 
   void gotoHomeScreen() { setCurrScreen(home); }
   void showAlert(const char* text, int duration_millis);
+#if UI_MAP_PAGE
+  int renderMap(DisplayDriver& display, int page, int num_pages, bool radar);
+  bool hasMapHere();
+  int renderIdle(DisplayDriver& display);
+  bool handleMapInput(char c);
+  void startIdle();
+  void stopIdle();
+#endif
   int  getMsgCount() const { return _msgcount; }
   bool hasDisplay() const { return _display != NULL; }
   bool isButtonPressed() const;
@@ -148,6 +193,13 @@ public:
   void onQueueSizeChanged(int offline_queue_size) override;
   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
   void onControlDataRecv(const mesh::Packet* pkt) override;
+#if UI_MAP_PAGE
+  void onPacketRecv(const mesh::Packet* pkt) override;
+  void onTraceSent(uint32_t tag, uint8_t flags, const uint8_t* path_hashes, uint8_t path_len, uint32_t est_timeout) override;
+  void showTrace();
+  void onTraceRecv(mesh::Packet* pkt, uint32_t tag, uint32_t auth_code, uint8_t flags, const uint8_t* path_snrs,
+                   const uint8_t* path_hashes, uint8_t path_len) override;
+#endif
 
   // from AbstractUITask
   void notify(UIEventType t = UIEventType::none) override;

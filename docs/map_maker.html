@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MeshCore map maker</title>
+<style>
+:root { color-scheme: dark; --line: #2c3036; --dim: #9aa1ab; --hot: #ff7a3d; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #0e0f11; color: #eceef1; font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 760px; margin: auto; padding: 28px 16px 60px; display: grid; gap: 18px; }
+h1 { margin: 0; font-size: 28px; line-height: 1.15; }
+h2 { margin: 12px 0 0; font-size: 18px; }
+p { margin: 0; color: var(--dim); }
+form, .row { display: flex; gap: 10px; flex-wrap: wrap; }
+input { flex: 1 1 220px; }
+input, button { font: inherit; min-height: 46px; border-radius: 10px; border: 1px solid var(--line); background: #17191c; color: inherit; padding: 8px 14px; }
+button { cursor: pointer; }
+button.go { background: var(--hot); border-color: var(--hot); color: #160a05; font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+#screen { width: 100%; aspect-ratio: 2; background: #000; border: 10px solid #1b1d20; border-radius: 18px; touch-action: none; cursor: grab; display: block; }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+li { display: flex; align-items: center; gap: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 6px 14px; }
+li button { min-height: 38px; }
+li b { flex: 1; font-weight: 600; cursor: pointer; }
+ol { margin: 0; padding-left: 22px; display: grid; gap: 6px; }
+#bar { height: 8px; border-radius: 4px; background: #22252a; overflow: hidden; }
+#bar i { display: block; height: 100%; width: 0; background: var(--hot); }
+#status { min-height: 1.5em; color: #eceef1; }
+small { color: var(--dim); }
+a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+<h1>MeshCore map maker</h1>
+<p>Pick the places you want, download one file and drop it on your board. It works anywhere in the world.</p>
+
+<form id="search">
+  <input id="q" placeholder="City or place" aria-label="City or place" autocomplete="off">
+  <button class="go" id="add">Add area</button>
+  <button type="button" id="here">Use my location</button>
+</form>
+<div id="status" role="status"></div>
+<ul id="areas"></ul>
+
+<canvas id="screen" width="1024" height="512" aria-label="Preview of the map on a 128 by 64 screen"></canvas>
+<div class="row"><button id="in">Zoom in</button><button id="out">Zoom out</button></div>
+
+<div id="bar"><i></i></div>
+<small id="size"></small>
+<small id="found"></small>
+<button class="go" id="save" disabled>Download map</button>
+
+<h2>Put it on the board</h2>
+<ol>
+  <li style="display:list-item;border:0;padding:0">Connect the board by USB and press its reset button twice, quickly. It shows up as a USB drive.</li>
+  <li style="display:list-item;border:0;padding:0">Drag the downloaded <code>.uf2</code> file onto that drive. The board restarts with the new map.</li>
+</ol>
+<p>Your firmware, contacts and messages stay as they are. A new map replaces the previous one. Only use it on nRF52840 boards whose MeshCore firmware has the map page.</p>
+<small>Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by <a href="https://openfreemap.org">OpenFreeMap</a> © <a href="https://openmaptiles.org">OpenMapTiles</a>, place search by <a href="https://photon.komoot.io">Photon</a>, well known places from <a href="https://www.wikidata.org">Wikidata</a> by way of <a href="https://qlever.dev">QLever</a>. The place you search for is sent to these services.</small>
+</main>
+
+<script id="mapmaker">
+// The file format is described in src/helpers/ui/companion-new/MapPack.h
+const MAP_ADDR = 0xB4000, MAP_MAX = 0x20000, UF2_FAMILY = 0xADA52840;
+const M_LAT = 111320;                       // metres per degree of latitude
+const STEP = 8, COARSE_SHIFT = 3;           // coordinates are in steps of 8 m, or 64 m for the coarse layer
+const WATER = 0, MOTORWAY = 1, ROAD = 2, STREET = 3, TRAIL = 4, COARSE = 1, CLOSE = 2;
+// symbols
+const PLACE = 16, SIGHT = 17, TOWER = 18, STADIUM = 19, UNIVERSITY = 20, PARK = 21, BRIDGE = 22, STATION = 23, CASTLE = 24, AIRPORT = 25, PEAK = 26, TRAIL_NAME = 27;
+const LAYERS = [
+  { lod: 0,      zoom: 10, half: 32000,  tol: 25,  minArea: 40e3, roads: { motorway: MOTORWAY, trunk: MOTORWAY, primary: ROAD }, gap: 80,  minRoad: 400 },
+  { lod: COARSE, zoom: 8,  half: 130000, tol: 220, minArea: 4e6, roads: { motorway: MOTORWAY }, gap: 700, minRoad: 6000 },
+  { lod: CLOSE,  zoom: 12, half: 12000, tol: 8,  minArea: 4e3, roads: { motorway: MOTORWAY, trunk: MOTORWAY, primary: ROAD, secondary: ROAD, tertiary: STREET }, gap: 45, minRoad: 160 },
+];
+
+// ---- vector tiles
+
+function decodeTile(b) {
+  let p = 0;
+  const text = new TextDecoder();
+  const varint = () => { let r = 0, s = 1, c; do { c = b[p++]; r += (c & 127) * s; s *= 128; } while (c & 128); return r; };
+  const each = (end, f) => {
+    while (p < end) {
+      const k = varint(), wire = k & 7;
+      if (wire === 2) { const n = varint(), e = p + n; f(k >> 3, e); p = e; }
+      else if (wire === 0) f(k >> 3, varint());
+      else p += wire === 5 ? 4 : 8;
+    }
+  };
+  const layers = {};
+  each(b.length, (t, end) => {
+    if (t !== 3) return;
+    const l = { features: [], keys: [], values: [], extent: 4096 };
+    each(end, (t, e) => {
+      if (t === 1) l.name = text.decode(b.subarray(p, e));
+      else if (t === 2) {
+        const f = { tags: [], geom: [], type: 0 };
+        each(e, (t, x) => {
+          if (t === 2) while (p < x) f.tags.push(varint());
+          else if (t === 3) f.type = x;
+          else if (t === 4) while (p < x) f.geom.push(varint());
+        });
+        l.features.push(f);
+      }
+      else if (t === 3) l.keys.push(text.decode(b.subarray(p, e)));
+      else if (t === 4) { let v; each(e, (t, x) => { v = t === 1 ? text.decode(b.subarray(p, x)) : x; }); l.values.push(v); }
+      else if (t === 5) l.extent = e;
+    });
+    layers[l.name] = l;
+  });
+  return layers;
+}
+
+function tagsOf(layer, f) {
+  const o = {};
+  for (let i = 0; i < f.tags.length; i += 2) o[layer.keys[f.tags[i]]] = layer.values[f.tags[i + 1]];
+  return o;
+}
+
+function partsOf(f) {   // lines or rings, in tile coordinates
+  const parts = [];
+  let x = 0, y = 0, cur = null, i = 0;
+  const delta = () => { const v = f.geom[i++]; return (v >>> 1) ^ -(v & 1); };
+  while (i < f.geom.length) {
+    const c = f.geom[i++], n = c >> 3;
+    if ((c & 7) === 7) { cur.push(cur[0].slice()); continue; }
+    for (let k = 0; k < n; k++) {
+      x += delta(); y += delta();
+      if ((c & 7) === 1) parts.push(cur = []);
+      cur.push([x, y]);
+    }
+  }
+  return parts;
+}
+
+// ---- geometry, in metres
+
+const ringArea = r => { let a = 0; for (let i = 1; i < r.length; i++) a += r[i - 1][0] * r[i][1] - r[i][0] * r[i - 1][1]; return a / 2; };
+const lengthOf = l => { let d = 0; for (let i = 1; i < l.length; i++) d += Math.hypot(l[i][0] - l[i - 1][0], l[i][1] - l[i - 1][1]); return d; };
+
+function simplify(pts, tol) {   // Douglas-Peucker
+  if (pts.length < 3) return pts;
+  const keep = new Uint8Array(pts.length);
+  keep[0] = keep[pts.length - 1] = 1;
+  const stack = [];
+  const closed = pts[0][0] === pts.at(-1)[0] && pts[0][1] === pts.at(-1)[1];
+  if (closed) {   // start from the point farthest from the first
+    let far = 0, best = -1;
+    pts.forEach((q, i) => { const d = Math.hypot(q[0] - pts[0][0], q[1] - pts[0][1]); if (d > best) { best = d; far = i; } });
+    keep[far] = 1;
+    stack.push([0, far], [far, pts.length - 1]);
+  } else stack.push([0, pts.length - 1]);
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const [x0, y0] = pts[a], dx = pts[b][0] - x0, dy = pts[b][1] - y0, len = dx * dx + dy * dy || 1;
+    let best = tol * tol, at = 0;
+    for (let i = a + 1; i < b; i++) {
+      const u = Math.max(0, Math.min(1, ((pts[i][0] - x0) * dx + (pts[i][1] - y0) * dy) / len));
+      const ex = pts[i][0] - x0 - u * dx, ey = pts[i][1] - y0 - u * dy, d = ex * ex + ey * ey;
+      if (d > best) { best = d; at = i; }
+    }
+    if (at) { keep[at] = 1; stack.push([a, at], [at, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+
+function clipLine(line, [x0, y0, x1, y1]) {
+  const out = [];
+  let cur = null;
+  for (let i = 1; i < line.length; i++) {
+    const [ax, ay] = line[i - 1], [bx, by] = line[i], dx = bx - ax, dy = by - ay;
+    let t0 = 0, t1 = 1;
+    for (const [p, q] of [[-dx, ax - x0], [dx, x1 - ax], [-dy, ay - y0], [dy, y1 - ay]]) {
+      if (p === 0) { if (q < 0) t0 = 2; }
+      else if (p < 0) t0 = Math.max(t0, q / p);
+      else t1 = Math.min(t1, q / p);
+    }
+    if (t0 >= t1) { cur = null; continue; }
+    if (!cur || t0 > 0) out.push(cur = [[ax + t0 * dx, ay + t0 * dy]]);
+    cur.push([ax + t1 * dx, ay + t1 * dy]);
+    if (t1 < 1) cur = null;
+  }
+  return out;
+}
+
+function clipRing(ring, [x0, y0, x1, y1]) {   // Sutherland-Hodgman
+  for (const [axis, at, sign] of [[0, x0, 1], [0, x1, -1], [1, y0, 1], [1, y1, -1]]) {
+    const inside = p => (p[axis] - at) * sign >= 0, out = [];
+    for (let i = 0; i < ring.length - 1; i++) {
+      const a = ring[i], b = ring[i + 1];
+      if (inside(a)) out.push(a);
+      if (inside(a) !== inside(b)) {
+        const u = (at - a[axis]) / (b[axis] - a[axis]), q = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+        q[axis] = at;
+        out.push(q);
+      }
+    }
+    if (out.length < 3) return [];
+    ring = [...out, out[0]];
+  }
+  return ring;
+}
+
+function joinLines(lines) {   // connects pieces that share an end
+  const key = p => Math.round(p[0] / 3) + "," + Math.round(p[1] / 3), ends = new Map(), used = new Set(), out = [];
+  lines.forEach((l, i) => { for (const p of [l[0], l.at(-1)]) { const k = key(p); ends.has(k) ? ends.get(k).push(i) : ends.set(k, [i]); } });
+  const next = p => (ends.get(key(p)) || []).find(i => !used.has(i));
+  lines.forEach((l, i) => {
+    if (used.has(i)) return;
+    used.add(i);
+    l = l.slice();
+    for (let side = 0; side < 2; side++) {
+      for (let j; (j = next(l.at(-1))) !== undefined;) {
+        used.add(j);
+        const m = lines[j];
+        l.push(...(key(m[0]) === key(l.at(-1)) ? m : m.slice().reverse()).slice(1));
+      }
+      l.reverse();
+    }
+    out.push(l);
+  });
+  return out;
+}
+
+function dropParallel(groups, gap, minLen) {   // divided roads are mapped as two lines, keep one
+  const grid = new Map(), cell = (x, y) => Math.floor(x / gap) * 100003 + Math.floor(y / gap);
+  const step = gap / 2;
+  let id = 0;
+  return groups.map(lines => {
+    const kept = [];
+    for (const line of lines.map(l => [lengthOf(l), l]).sort((a, b) => b[0] - a[0])) {
+      if (line[0] < minLen) continue;
+      const pts = [];
+      for (let i = 1; i < line[1].length; i++) {
+        const [a, b] = [line[1][i - 1], line[1][i]], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+        for (let k = 0; k < n; k++) pts.push([a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n]);
+      }
+      pts.push(line[1].at(-1));
+      const covered = pts.map(([x, y]) => {
+        for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++)
+          for (const q of grid.get(cell(x + i * gap, y + j * gap)) || []) if (Math.hypot(q[0] - x, q[1] - y) < gap) return true;
+        return false;
+      });
+      // short covered runs are crossings, so they stay
+      for (let i = 0; i < pts.length;) {
+        let j = i;
+        while (j < pts.length && covered[j] === covered[i]) j++;
+        if (covered[i] && j - i < 10) covered.fill(false, i, j);
+        i = j;
+      }
+      const add = [];
+      for (let i = 0; i < pts.length;) {
+        let j = i;
+        while (j < pts.length && !covered[j]) j++;
+        if ((j - i) * step >= minLen / 2 && j - i > 1) add.push(pts.slice(i, Math.min(j + 1, pts.length)));
+        i = j + 1;
+      }
+      for (const a of add) {
+        kept.push(a);
+        for (const q of a) { const k = cell(q[0], q[1]); grid.has(k) ? grid.get(k).push(q) : grid.set(k, [q]); }
+      }
+    }
+    return kept;
+  });
+}
+
+// ---- one area
+
+let tileUrl = null;
+const tileCache = new Map();
+
+async function getTile(z, x, y) {
+  const n = 2 ** z;
+  if (y < 0 || y >= n) return null;
+  x = (x % n + n) % n;
+  const id = `${z}/${x}/${y}`;
+  if (!tileCache.has(id)) {
+    if (!tileUrl) tileUrl = (await (await fetch("https://tiles.openfreemap.org/planet")).json()).tiles[0];
+    const r = await fetch(tileUrl.replace("{z}", z).replace("{x}", x).replace("{y}", y));
+    if (!r.ok && r.status !== 404 && r.status !== 204) throw new Error("Map server answered " + r.status);
+    tileCache.set(id, r.ok ? decodeTile(new Uint8Array(await r.arrayBuffer())) : {});
+  }
+  return tileCache.get(id);
+}
+
+// ---- symbols: important places and names
+
+const ascii = t => t.replace(/ß/g, "ss").replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[đĐ]/g, "d").replace(/[łŁ]/g, "l").replace(/[’‘]/g, "'").replace(/[–—]/g, "-").replace(/ı/g, "i")
+  .normalize("NFD").replace(/[^\x20-\x7e]/g, "").trim();
+const SIGHT_TYPES = [   // the first match counts
+  [AIRPORT, /airport|aerodrome/], [STADIUM, /stadium|venue|ballpark|\barena\b|velodrome|race ?track|racing circuit/],
+  [CASTLE, /castle|\bfort\b|fortress|citadel|palace/], [UNIVERSITY, /universit|polytechnic/],
+  [SIGHT, /museum|gallery|opera|theat|concert|library|legislative building|parliament|city hall|seat of|courthouse|temple|shrine|cathedral|church|basilica|mosque|synagogue|abbey|monastery/],
+  [TOWER, /tower|skyscraper|lighthouse|monument|memorial|statue|sculpture|\bbell\b|obelisk/], [BRIDGE, /bridge/],
+  [STATION, /railway station|metro station|central station|train station/], [PEAK, /mountain|\bhill\b|peak|volcano|summit/],
+  [PARK, /\bpark\b|garden|\bzoo\b|forest|nature reserve|cemetery|beach/], [SIGHT, /heritage|landmark|historic|tourist attraction|archaeological|building|square|museum ship/]];
+const NOT_A_SIGHT = /municipality|human settlement|county|\bborough of|\bcity (in|of)|\btown (in|of)|big city|prison|company|business school|event|\bcountry\b(?! (house|estate))|former state|shogunate|empire|dictatorship|feudal|regime|\bprovince\b|historical region/;
+
+// Well known places from Wikidata, by the number of languages that have an article on them
+async function getSights(lat, lon, half) {
+  const dy = half / M_LAT, dx = dy / Math.cos(lat * Math.PI / 180);
+  const [w, e, n, u] = [lon - dx, lon + dx, lat + dy, lat - dy].map(v => v.toFixed(4));
+  const select = `SELECT ?i ?n ?l (SAMPLE(?c) AS ?p) (GROUP_CONCAT(DISTINCT ?t; separator=",") AS ?ts) WHERE {`;
+  const rest = `?i wdt:P31 ?y. ?y rdfs:label ?t. FILTER(LANG(?t) = "en") ?i rdfs:label ?l. FILTER(LANG(?l) = "en") } GROUP BY ?i ?n ?l ORDER BY DESC(?n) LIMIT 300`;
+  const servers = [   // the first is a much faster copy
+    ["https://qlever.dev/api/wikidata?query=", 12000, `PREFIX wdt: <http://www.wikidata.org/prop/direct/> PREFIX wikibase: <http://wikiba.se/ontology#>
+      PREFIX geof: <http://www.opengis.net/def/function/geosparql/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ${select} ?i wdt:P625 ?c. ?i wikibase:sitelinks ?n. FILTER(?n >= 9)
+      FILTER(geof:latitude(?c) > ${u} && geof:latitude(?c) < ${n} && geof:longitude(?c) > ${w} && geof:longitude(?c) < ${e}) ${rest}`],
+    ["https://query.wikidata.org/sparql?format=json&query=", 25000, `${select} hint:Query hint:optimizer "None".
+      SERVICE wikibase:box { ?i wdt:P625 ?c. bd:serviceParam wikibase:cornerSouthWest "Point(${w} ${u})"^^geo:wktLiteral; wikibase:cornerNorthEast "Point(${e} ${n})"^^geo:wktLiteral. }
+      ?i wikibase:sitelinks ?n. FILTER(?n >= 9) ${rest}`]];
+  let rows = null, error;
+  for (const [url, timeout, query] of [servers[0], ...servers]) {   // it's sometimes busy
+    try {
+      const r = await fetch(url + encodeURIComponent(query), { headers: { Accept: "application/sparql-results+json" }, signal: AbortSignal.timeout(timeout) });
+      if (!r.ok) throw new Error("answered " + r.status);
+      rows = (await r.json()).results.bindings;
+      break;
+    } catch (e) { error = e; await new Promise(r => setTimeout(r, 500)); }
+  }
+  if (!rows) throw error;
+  const out = [];
+  for (const b of rows) {
+    const types = b.ts.value.toLowerCase(), hit = NOT_A_SIGHT.test(types) ? null : SIGHT_TYPES.find(([, re]) => re.test(types));
+    const at = b.p.value.match(/point\((\S+) (\S+)\)/i);
+    if (hit && at) out.push({ kind: hit[0], name: ascii(b.l.value), lat: +at[2], lon: +at[1], fame: +b.n.value });
+  }
+  return out;
+}
+
+// Paths and tracks outside of the streets, and their names
+const trailCache = new Map();
+async function getTrails(lat, lon, half) {
+  const id = [lat, lon, half].join();
+  if (trailCache.has(id)) return trailCache.get(id);
+  const n = 2 ** 13, mLon = M_LAT * Math.cos(lat * Math.PI / 180), lines = [], names = [], jobs = [];
+  const tx = v => (v + 180) / 360 * n, ty = v => (1 - Math.asinh(Math.tan(v * Math.PI / 180)) / Math.PI) / 2 * n;
+  for (let y = Math.floor(ty(Math.min(85, lat + half / M_LAT))); y <= Math.floor(ty(Math.max(-85, lat - half / M_LAT))); y++)
+    for (let x = Math.floor(tx(lon - half / mLon)); x <= Math.floor(tx(lon + half / mLon)); x++) jobs.push(getTile(13, x, y).then(t => [x, y, t]));
+  for (const [x, y, tile] of await Promise.all(jobs)) {
+    for (const layer of ["transportation", "transportation_name"]) {
+      const l = tile && tile[layer];
+      if (!l) continue;
+      const toMetres = p => [((x + p[0] / l.extent) / n * 360 - 180 - lon) * mLon, (Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + p[1] / l.extent) / n))) * 180 / Math.PI - lat) * M_LAT];
+      const a = toMetres([0, l.extent]), b = toMetres([l.extent, 0]);
+      const clip = [Math.max(a[0], -half), Math.max(a[1], -half), Math.min(b[0], half), Math.min(b[1], half)];
+      for (const f of l.features) {
+        const t = tagsOf(l, f);
+        if (f.type !== 2 || !(t.class === "track" || (t.class === "path" && (/^(path|bridleway)$/.test(t.subclass) || (/^(footway|cycleway)$/.test(t.subclass) && (t.surface === "unpaved" || layer === "transportation_name")))))) continue;
+        const parts = partsOf(f).flatMap(part => clipLine(part.map(toMetres), clip));
+        if (layer === "transportation") { lines.push(...parts); continue; }
+        const name = ascii(t["name:en"] || t["name:latin"] || t.name || "").split(";")[0];
+        if (name.length < 3) continue;
+        for (const l of parts) {   // about every 600 m, so that there's one on the screen
+          const len = lengthOf(l), count = Math.max(1, Math.round(len / 600));
+          for (let i = 1, at = 0, k = 0; i < l.length && k < count; i++) {
+            const d = Math.hypot(l[i][0] - l[i - 1][0], l[i][1] - l[i - 1][1]);
+            for (; k < count && at + d >= len * (k + .5) / count; k++) {
+              const u = (len * (k + .5) / count - at) / d;
+              names.push({ kind: TRAIL_NAME, name, x: l[i - 1][0] + (l[i][0] - l[i - 1][0]) * u, y: l[i - 1][1] + (l[i][1] - l[i - 1][1]) * u, len });
+            }
+            at += d;
+          }
+        }
+      }
+    }
+  }
+  const out = { lines, names: [] };
+  for (const a of names.sort((a, b) => b.len - a.len))
+    if (a.len > 150 && !out.names.some(b => Math.hypot(a.x - b.x, a.y - b.y) < (a.name === b.name ? 450 : 100))) out.names.push(a);
+  trailCache.set(id, out);
+  return out;
+}
+
+function keepLongest(lines, bytes, tol) {
+  const out = [];
+  for (const l of lines.map(l => [lengthOf(l), simplify(l, tol)]).sort((a, b) => b[0] - a[0])) {
+    if ((bytes -= 8 + l[1].length * 2) < 0) break;
+    out.push(l[1]);
+  }
+  return out;
+}
+
+const symbolCache = new Map();
+const failedSights = new Set();   // areas for which they couldn't be loaded, in this run of makeAreas()
+
+// The most important ones first, as the device shows only a few at a time
+async function getSymbols(lat, lon) {
+  const id = lat + "," + lon;
+  if (symbolCache.has(id)) return symbolCache.get(id);
+  const mLon = M_LAT * Math.cos(lat * Math.PI / 180), found = [];
+  const sights = failedSights.has(id) ? [] : getSights(lat, lon, 25000).catch(() => { failedSights.add(id); return []; });
+  for (const [zoom, half] of [[10, 32000], [12, 8000]]) {
+    const n = 2 ** zoom, tx = v => (v + 180) / 360 * n, ty = v => (1 - Math.asinh(Math.tan(v * Math.PI / 180)) / Math.PI) / 2 * n, jobs = [];
+    for (let y = Math.floor(ty(Math.min(85, lat + half / M_LAT))); y <= Math.floor(ty(Math.max(-85, lat - half / M_LAT))); y++)
+      for (let x = Math.floor(tx(lon - half / mLon)); x <= Math.floor(tx(lon + half / mLon)); x++) jobs.push(getTile(zoom, x, y).then(t => [x, y, t]));
+    for (const [x, y, tile] of await Promise.all(jobs)) {
+      for (const layer of ["place", "aerodrome_label", "mountain_peak"]) {
+        const l = tile && tile[layer];
+        for (const f of l ? l.features : []) {
+          const t = tagsOf(l, f), name = ascii(t["name:en"] || t["name:latin"] || t.name || "").replace(/ (Charter )?Township$/, ""), [px, py] = partsOf(f)[0]?.[0] || [];
+          if (name.length < 2 || px === undefined || px < 0 || py < 0 || px >= l.extent || py >= l.extent) continue;
+          let kind = PLACE, fame = { city: 60, town: 30, village: 9, suburb: 8, quarter: 6, neighbourhood: 5, hamlet: 3 }[t.class] + (25 - (t.rank || 25)) / 25;
+          if (layer === "aerodrome_label") { kind = AIRPORT; fame = { international: 45, public: 14, regional: 14, military: 10 }[t.class] || 4; }
+          if (layer === "mountain_peak") { kind = PEAK; fame = 9 - (t.rank || 9); }
+          if (!fame) continue;
+          found.push({ kind, name, fame, lon: (x + px / l.extent) / n * 360 - 180, lat: Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + py / l.extent) / n))) * 180 / Math.PI });
+        }
+      }
+    }
+  }
+  const out = [], all = [...await sights, ...found].sort((a, b) => b.fame - a.fame);
+  for (const a of all) {
+    a.x = (a.lon - lon) * mLon; a.y = (a.lat - lat) * M_LAT;
+    if (Math.max(Math.abs(a.x), Math.abs(a.y)) > 32000) continue;
+    // the same place from both sources, or too close to something better known to be shown
+    if (out.some(b => { const d = Math.hypot(a.x - b.x, a.y - b.y); return d < (a.kind === b.kind ? a.kind === AIRPORT ? 4000 : 250 : 60) || (a.name === b.name && d < 5000); })) continue;
+    out.push(a);
+  }
+  if (!failedSights.has(id)) symbolCache.set(id, out);
+  return out;
+}
+
+// Returns { name, lat, lon, half: [fine, coarse, close], symbols, features: [{ kind, lod, parts }] }, parts in steps from the centre
+async function makeArea({ name, lat, lon }, detail = 1, close = 12000, maxSymbols = 260, trailBytes = 24000) {
+  const mLon = M_LAT * Math.cos(lat * Math.PI / 180);
+  const features = [];
+  for (let o of LAYERS) {
+    if (o.lod === CLOSE) o = { ...o, half: close };
+    if (!o.half) continue;
+    const n = 2 ** o.zoom, tol = o.tol * detail, minArea = o.minArea * detail;
+    const tx = v => (v + 180) / 360 * n, ty = v => (1 - Math.asinh(Math.tan(v * Math.PI / 180)) / Math.PI) / 2 * n;
+    const lonAt = x => x / n * 360 - 180, latAt = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+    const top = Math.min(85, lat + o.half / M_LAT), bottom = Math.max(-85, lat - o.half / M_LAT);
+    const jobs = [];
+    for (let y = Math.floor(ty(top)); y <= Math.floor(ty(bottom)); y++)
+      for (let x = Math.floor(tx(lon - o.half / mLon)); x <= Math.floor(tx(lon + o.half / mLon)); x++)
+        jobs.push(getTile(o.zoom, x, y).then(t => [x, y, t]));
+    const frame = [-o.half, -o.half, o.half, o.half], roads = { [MOTORWAY]: [], [ROAD]: [], [STREET]: [] };
+    for (const [x, y, tile] of await Promise.all(jobs)) {
+      if (!tile) continue;
+      const toMetres = (l, p) => [(lonAt(x + p[0] / l.extent) - lon) * mLon, (latAt(y + p[1] / l.extent) - lat) * M_LAT];
+      if (tile.water) {
+        for (const f of tile.water.features) {
+          if (f.type !== 3 || tagsOf(tile.water, f).class === "swimming_pool") continue;
+          const e = tile.water.extent, group = [];
+          let keep = false;
+          const flush = () => { if (group.length) features.push({ kind: WATER, lod: o.lod, parts: group.splice(0) }); };
+          for (const part of partsOf(f)) {
+            const outer = ringArea(part) > 0;
+            if (outer) flush();
+            const ring = part.map(p => toMetres(tile.water, p)), big = Math.abs(ringArea(ring)) >= minArea;
+            // a small piece at the edge of a tile can be the end of something larger
+            const atEdge = part.some(p => p[0] <= 0 || p[1] <= 0 || p[0] >= e || p[1] >= e);
+            if (outer) keep = big || (atEdge && Math.abs(ringArea(ring)) > minArea / 8);
+            if (!keep || (!outer && !big)) continue;
+            const c = clipRing(ring, frame);
+            if (c.length) group.push(simplify(c, tol));
+          }
+          flush();
+        }
+      }
+      if (tile.transportation) {
+        const l = tile.transportation, a = toMetres(l, [0, l.extent]), b = toMetres(l, [l.extent, 0]);
+        const clip = [Math.max(a[0], frame[0]), Math.max(a[1], frame[1]), Math.min(b[0], frame[2]), Math.min(b[1], frame[3])];
+        for (const f of l.features) {
+          const t = tagsOf(l, f), kind = o.roads[t.class];
+          if (f.type !== 2 || !kind || t.ramp) continue;
+          for (const part of partsOf(f)) roads[kind].push(...clipLine(part.map(p => toMetres(l, p)), clip));
+        }
+      }
+    }
+    const kinds = [MOTORWAY, ROAD, STREET, TRAIL], lines = dropParallel(kinds.slice(0, 3).map(k => joinLines(roads[k])), o.gap, o.minRoad);
+    lines.push(o.lod === CLOSE ? keepLongest(dropParallel([joinLines((await getTrails(lat, lon, o.half)).lines)], 25, 250)[0], trailBytes, tol * 1.5) : []);
+    // grouped by square, so that the device can skip what is out of view
+    for (const kind of kinds) {
+      const groups = new Map(), size = o.lod === CLOSE ? 2000 : o.half / 3;
+      for (let l of lines[kind - MOTORWAY]) {
+        l = simplify(l, tol);
+        const k = Math.floor(l[l.length >> 1][0] / size) + "," + Math.floor(l[l.length >> 1][1] / size);
+        groups.has(k) ? groups.get(k).push(l) : groups.set(k, [l]);
+      }
+      for (const parts of groups.values()) features.push({ kind, lod: o.lod, parts });
+    }
+  }
+  const area = { name, lat, lon, detail, close, half: LAYERS.map(o => o.half / STEP), features: [], symbols: (await getSymbols(lat, lon)).slice(0, maxSymbols) };
+  if (close) area.symbols.push(...(await getTrails(lat, lon, close)).names.slice(0, maxSymbols));
+  for (const f of features) {
+    const s = f.lod === COARSE ? STEP << COARSE_SHIFT : STEP;
+    const parts = f.parts.map(l => l.map(p => [Math.round(p[0] / s), Math.round(p[1] / s)]).filter((p, i, a) => !i || p[0] !== a[i - 1][0] || p[1] !== a[i - 1][1]))
+      .filter(l => l.length > 1);
+    if (parts.length) area.features.push({ kind: f.kind, lod: f.lod, parts });
+  }
+  return area;
+}
+
+// All places at the most detail that fits
+async function makeAreas(places) {
+  let areas = [];
+  failedSights.clear();
+  for (const [detail, close] of [[1, 12000], [1, 8000], [1, 5000], [1.4, 5000], [2, 4000], [2.8, 3000], [2.8, 0], [4, 0], [6, 0]]) {
+    areas = [];
+    for (const p of places) areas.push(await makeArea(p, detail, close, close ? Math.round(300 / Math.max(1.2, places.length)) : 60, Math.min(24000, 40000 / places.length / detail)));
+    if (packMap(areas).length <= MAP_MAX) break;
+  }
+  return areas;
+}
+
+// ---- file
+
+function crc32(b) {
+  let c = ~0;
+  for (const v of b) { c ^= v; for (let i = 0; i < 8; i++) c = c >>> 1 ^ (c & 1 ? 0xEDB88320 : 0); }
+  return ~c >>> 0;
+}
+
+function packMap(areas) {
+  const bytes = [], count = areas.reduce((n, a) => n + a.features.length + a.symbols.length, 0);
+  const headLen = 32 + areas.length * 48 + count * 16;
+  const head = new DataView(new ArrayBuffer(headLen));
+  const put16 = v => bytes.push(v & 255, v >> 8 & 255), nameAt = new Map();
+  let fpos = 32 + areas.length * 48;
+  areas.forEach((a, i) => {
+    const o = 32 + i * 48;
+    head.setFloat32(o, a.lat, true);
+    head.setFloat32(o + 4, a.lon, true);
+    head.setFloat32(o + 8, STEP / M_LAT, true);
+    head.setFloat32(o + 12, STEP / (M_LAT * Math.cos(a.lat * Math.PI / 180)), true);
+    head.setUint16(o + 16, a.half[0], true);
+    head.setUint16(o + 18, a.half[1], true);
+    head.setUint32(o + 20, fpos, true);
+    head.setUint32(o + 24, a.features.length + a.symbols.length, true);
+    new TextEncoder().encode(a.name.normalize("NFD").replace(/[^\x20-\x7e]/g, "")).slice(0, 19).forEach((c, k) => head.setUint8(o + 28 + k, c));
+    for (const f of a.symbols) {   // first, so that they are found without looking at everything
+      const x = Math.round(f.x / STEP), y = Math.round(f.y / STEP);
+      head.setUint8(fpos, f.kind);
+      const name = f.name.slice(0, 27);
+      if (!nameAt.has(name)) {
+        nameAt.set(name, headLen + bytes.length);
+        bytes.push(...new TextEncoder().encode(name), 0);
+      }
+      head.setUint32(fpos + 4, nameAt.get(name), true);
+      [x, y, x, y].forEach((v, k) => head.setInt16(fpos + 8 + k * 2, v, true));
+      fpos += 16;
+    }
+    for (const f of a.features) {
+      const all = f.parts.flat(), xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+      head.setUint8(fpos, f.kind);
+      head.setUint8(fpos + 1, f.lod);
+      head.setUint16(fpos + 2, f.parts.length, true);
+      head.setUint32(fpos + 4, headLen + bytes.length, true);
+      [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].forEach((v, k) => head.setInt16(fpos + 8 + k * 2, v, true));
+      fpos += 16;
+      for (const l of f.parts) {
+        const d = [];
+        for (let k = 1; k < l.length; k++) {   // steps of at most 127, long edges are split
+          const dx = l[k][0] - l[k - 1][0], dy = l[k][1] - l[k - 1][1], n = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 126);
+          for (let j = 1; j <= n; j++) d.push(Math.round(dx * j / n) - Math.round(dx * (j - 1) / n), Math.round(dy * j / n) - Math.round(dy * (j - 1) / n));
+        }
+        put16(l[0][0]); put16(l[0][1]); put16(d.length / 2);
+        bytes.push(...d.map(v => v & 255));
+      }
+    }
+  });
+  const out = new Uint8Array(headLen + bytes.length);
+  head.setUint32(0, 0x314D434D, true);   // "MCM1"
+  head.setUint32(4, out.length, true);
+  head.setUint16(12, 2, true);
+  head.setUint16(14, areas.length, true);
+  head.setUint16(16, areas.length ? areas[0].close / STEP : 0, true);
+  out.set(new Uint8Array(head.buffer));
+  out.set(bytes, headLen);
+  new DataView(out.buffer).setUint32(8, crc32(out.subarray(12)), true);
+  return out;
+}
+
+function toUF2(data, addr = MAP_ADDR) {
+  const n = Math.ceil(data.length / 256), out = new Uint8Array(n * 512), v = new DataView(out.buffer);
+  for (let i = 0; i < n; i++) {
+    [0x0A324655, 0x9E5D5157, 0x2000, addr + i * 256, 256, i, n, UF2_FAMILY].forEach((w, k) => v.setUint32(i * 512 + k * 4, w, true));
+    out.fill(255, i * 512 + 32, i * 512 + 288);
+    out.set(data.subarray(i * 256, i * 256 + 256), i * 512 + 32);
+    v.setUint32(i * 512 + 508, 0x0AB16F30, true);
+  }
+  return out;
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id), places = [], view = { lat: 0, lon: 0, mpp: 220 };
+let areas = [], busy = false, packed = null;
+const say = t => { $("status").textContent = t; };
+
+async function update() {
+  areas = await makeAreas(places);
+  packed = areas.length ? packMap(areas) : null;
+  const len = packed ? packed.length : 0;
+  $("bar").firstChild.style.width = Math.min(100, len / MAP_MAX * 100) + "%";
+  $("size").textContent = !len ? "" : len > MAP_MAX ? "Too much for one file: remove an area."
+    : `${Math.ceil(len / 1024)} of ${MAP_MAX / 1024} KB used` + (areas[0].detail > 2 ? ". Less detail, to make the areas fit." : ".");
+  const sights = [...new Set(areas.flatMap(a => a.symbols.filter(s => s.kind > PLACE && s.kind < TRAIL_NAME).slice(0, 6).map(s => s.name)))];
+  const trails = [...new Set(areas.flatMap(a => a.symbols.filter(s => s.kind === TRAIL_NAME).map(s => s.name)))].slice(0, 6);
+  $("found").textContent = [sights.length && "Places: " + sights.join(", ") + "…", trails.length && "Trails: " + trails.join(", ") + "…",
+    areas.length && failedSights.size > 0 && "Well known places could not be loaded, add the area again later to get them.",
+    areas.length && !areas[0].close && "Streets and trails don't fit with this many areas."].filter(Boolean).join(" ");
+  $("save").disabled = !len || len > MAP_MAX;
+  $("areas").replaceChildren(...places.map(p => {
+    const li = document.createElement("li"), b = document.createElement("b"), x = document.createElement("button");
+    b.textContent = p.name;
+    b.onclick = () => look(p);
+    x.textContent = "Remove";
+    x.onclick = () => run(async () => { places.splice(places.indexOf(p), 1); await update(); });
+    li.append(b, x);
+    return li;
+  }));
+  draw();
+}
+
+const look = p => { Object.assign(view, { lat: p.lat, lon: p.lon, mpp: 220 }); draw(); };
+
+async function addArea(name, lat, lon) {
+  say(`Getting the map of ${name}…`);
+  places.push({ name, lat, lon });
+  try { await update(); } catch (e) { places.pop(); throw e; }
+  say("");
+  look(places.at(-1));
+}
+
+async function run(f) {
+  if (busy) return;
+  busy = $("add").disabled = $("here").disabled = true;
+  try { await f(); } catch (e) { say("That didn't work: " + e.message); }
+  busy = $("add").disabled = $("here").disabled = false;
+}
+
+$("search").onsubmit = e => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (q) run(async () => {
+    say("Searching…");
+    const hit = (await (await fetch("https://photon.komoot.io/api/?limit=1&q=" + encodeURIComponent(q))).json()).features[0];
+    if (!hit) return say("No place found with that name.");
+    await addArea([hit.properties.name, hit.properties.state || hit.properties.country].filter(Boolean).join(", "), hit.geometry.coordinates[1], hit.geometry.coordinates[0]);
+    $("q").value = "";
+  });
+};
+$("here").onclick = () => run(async () => {
+  say("Waiting for your location…");
+  const c = (await new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, no, { timeout: 15000 }))).coords;
+  await addArea("My area", +c.latitude.toFixed(2), +c.longitude.toFixed(2));
+});
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([toUF2(packed)]));
+  a.download = "map-" + areas[0].name.split(",")[0].normalize("NFD").replace(/[^A-Za-z0-9]+/g, "-").toLowerCase() + ".uf2";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+// ---- preview, at the resolution of the device
+function draw() {
+  const small = new OffscreenCanvas(128, 64), c = small.getContext("2d", { willReadFrequently: true });
+  c.fillRect(0, 0, 128, 64);
+  c.lineJoin = "round";
+  for (const pass of [WATER, MOTORWAY, ROAD, STREET, TRAIL]) for (const a of areas) {
+    const fine = view.mpp < 150 && Math.abs(view.lat - a.lat) * M_LAT < a.half[0] * STEP;
+    const near = view.mpp < 30 && Math.max(Math.abs(view.lat - a.lat) * M_LAT, Math.abs(view.lon - a.lon) * M_LAT * Math.cos(a.lat * Math.PI / 180)) < a.close - 500;
+    const lod = near ? CLOSE : fine ? 0 : COARSE, k = Math.cos(view.lat * Math.PI / 180) / Math.cos(a.lat * Math.PI / 180);
+    const s = (STEP << (lod === COARSE ? COARSE_SHIFT : 0)) / view.mpp;
+    const ox = 64 + (a.lon - view.lon) * M_LAT * Math.cos(view.lat * Math.PI / 180) / view.mpp, oy = 32 - (a.lat - view.lat) * M_LAT / view.mpp;
+    for (const f of a.features) {
+      if (f.lod !== lod || f.kind !== pass || (pass === ROAD && view.mpp > 65)) continue;
+      const path = new Path2D();
+      for (const l of f.parts) l.forEach((p, i) => path[i ? "lineTo" : "moveTo"](ox + p[0] * s * k, oy - p[1] * s));
+      c.strokeStyle = c.fillStyle = pass === WATER ? "#fff" : "#888";
+      c.lineWidth = 1;
+      if (pass === WATER) c.fill(path, "evenodd");
+      c.stroke(path);
+    }
+  }
+  const d = c.getImageData(0, 0, 128, 64).data, g = $("screen").getContext("2d");
+  g.fillStyle = "#000"; g.fillRect(0, 0, 1024, 512);
+  g.fillStyle = "#eef5ff";
+  for (let y = 0; y < 64; y++) for (let x = 0; x < 128; x++) {
+    const v = d[(y * 128 + x) * 4];
+    if (v > 170 ? (x + y) % 2 === 0 : v > 60) g.fillRect(x * 8, y * 8, 7, 7);
+  }
+}
+const zoom = f => { view.mpp = Math.max(10, Math.min(3000, view.mpp * f)); draw(); };
+$("in").onclick = () => zoom(.7);
+$("out").onclick = () => zoom(1 / .7);
+$("screen").addEventListener("wheel", e => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15); }, { passive: false });
+$("screen").addEventListener("pointermove", e => {
+  if (!e.buttons) return;
+  const m = view.mpp * 128 / $("screen").clientWidth;
+  view.lon -= e.movementX * m / (M_LAT * Math.cos(view.lat * Math.PI / 180));
+  view.lat = Math.max(-80, Math.min(80, view.lat + e.movementY * m / M_LAT));
+  draw();
+});
+$("screen").addEventListener("pointerdown", e => e.target.setPointerCapture(e.pointerId));
+draw();
+</script>
+</body>
+</html>

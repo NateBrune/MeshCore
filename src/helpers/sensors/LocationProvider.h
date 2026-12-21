@@ -21,6 +21,15 @@ public:
         uint8_t fixMode = 0;            // from GSA: 2 = 2D, 3 = 3D, 0 = unknown
     };
 
+    // How the receiver itself moves. It measures this directly (Doppler), so it's much better than comparing positions,
+    // but the course is random while standing.
+    struct Motion {
+        bool valid = false;
+        float speed = 0;                // m/s over ground
+        float course = 0;               // radians clockwise from north
+        unsigned long measuredAt = 0;   // millis()
+    };
+
     struct FixStats {
         uint32_t lastTtffMs = 0; //time to first fix in ms
         uint32_t maxTtffMs = 0;
@@ -32,6 +41,7 @@ protected:
     bool _time_sync_needed = true;
     bool _gpsOn = false;
     LastFix _lastFix;
+    Motion _motion;
     FixStats _fixStats;
 
     void fixStatsFix(uint32_t ttffMs) {
@@ -57,6 +67,7 @@ public:
     virtual bool isValid() = 0;                       // current fix is valid
     virtual bool hasValidFix() { return getLastFix().valid || isValid(); }  // a valid fix was obtained at some point
     virtual LastFix getLastFix() const { return _lastFix; }  // snapshot of the last valid fix
+    virtual Motion getMotion() const { return _motion; }     // the last one
     virtual FixStats getFixStats() const { return _fixStats; }
     virtual long getTimestamp() = 0;
     virtual void sendSentence(const char * sentence) { }

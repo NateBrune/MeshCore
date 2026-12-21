@@ -97,8 +97,10 @@ public:
 #else
   uint8_t ui_gps_action = 0;
 #endif
-  uint8_t ui_double_tap = 0;
-  uint8_t ui_triple_tap = 0;
+  uint8_t ui_double_tap = 1;
+  uint8_t ui_triple_tap = 1;
+  uint8_t ui_idle = 1;    // idle show: 0 = off, 1 = lights up for packets, 2 = instead of turning the screen off
+  uint8_t ui_miles = 0;   // distances on the map page: 0 = km, 1 = miles
 #endif
 
 private:
@@ -277,6 +279,8 @@ private:
     def("gps_act", _parent->ui_gps_action);
     def("dbl_tap", _parent->ui_double_tap);
     def("tpl_tap", _parent->ui_triple_tap);
+    def("idle", _parent->ui_idle);
+    def("miles", _parent->ui_miles);
     }
   public:
     UI_Prefs(NodePrefs* parent) : _parent(parent) {}

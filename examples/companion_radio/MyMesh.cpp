@@ -1,4 +1,7 @@
 #include "MyMesh.h"
+#if UI_MAP_PAGE
+  #include <MapPack.h>
+#endif
 
 #include <Arduino.h> // needed for PlatformIO
 #ifdef ENABLE_WIFI_INTERFACE
@@ -300,6 +303,10 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 
     _serial->writeFrame(out_frame, i);
   }
+}
+
+void MyMesh::logRx(mesh::Packet* packet, int len, float score) {
+  if (_listener) _listener->onPacketRecv(packet);
 }
 
 bool MyMesh::isAutoAddEnabled() const {
@@ -1817,6 +1824,7 @@ void MyMesh::handleCmdFrame(size_t len) {
 
         uint32_t t = _radio->getEstAirtimeFor(pkt->payload_len + pkt->path_len + 2);
         uint32_t est_timeout = calcDirectTimeoutMillisFor(t, path_len >> path_sz);
+        if (_listener) _listener->onTraceSent(tag, flags, &cmd_frame[10], path_len, est_timeout);
 
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = 0;
@@ -2384,6 +2392,41 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     sprintf(reply, "> %d", _prefs.ui_nd_name);
     return true;
   }
+#if UI_MAP_PAGE
+  if (memcmp(command, "set ui.idle", 11) == 0) {
+    int mode = atoi(&command[11]);
+    _prefs.ui_idle = mode >= 0 && mode <= 2 ? mode : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_idle);
+    return true;
+  }
+  if (memcmp(command, "get ui.idle", 11) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_idle);
+    return true;
+  }
+  if (memcmp(command, "set ui.miles", 12) == 0) {
+    _prefs.ui_miles = atoi(&command[12]) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_miles);
+    return true;
+  }
+  if (memcmp(command, "get ui.miles", 12) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_miles);
+    return true;
+  }
+  if (memcmp(command, "get ui.map", 10) == 0) {
+    MapPack map;
+    if (map.open((const uint8_t *) MAP_FLASH_ADDR, MAP_FLASH_SIZE) && map.numAreas() > 0) {
+      strcpy(reply, "> ");
+      for (int i = 0; i < map.numAreas() && i < 6; i++) {
+        sprintf(strchr(reply, 0), "%s%.19s", i ? "; " : "", map.area(i)->name);
+      }
+    } else {
+      strcpy(reply, "> no map");
+    }
+    return true;
+  }
+#endif
 #ifdef UI_HAS_TAP_INPUT
   if (memcmp(command, "set ui.double_tap", 17) == 0) {
     _prefs.ui_double_tap = atoi(&command[17]) ? 1 : 0;

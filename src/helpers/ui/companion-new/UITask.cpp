@@ -36,6 +36,13 @@
 #define CTL_TYPE_NODE_DISCOVER_RESP     0x90
 
 #include "icons.h"
+#if UI_MAP_PAGE
+  // some platforms build with -Ofast, which makes this several times larger
+  #pragma GCC push_options
+  #pragma GCC optimize ("Os")
+  #include "MapView.h"
+  #pragma GCC pop_options
+#endif
 
 class SplashScreen : public UIScreen {
   UITask* _task;
@@ -124,6 +131,9 @@ struct AdvertPath {
 class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
+#if UI_MAP_PAGE
+    MAP, RADAR,
+#endif
     RECENT,
     RADIO,
 #ifdef BLE_PIN_CODE
@@ -270,6 +280,17 @@ public:
   }
 #endif
 
+#if UI_MAP_PAGE
+  int openMapPage() {   // returns the page before
+    const int before = _page;
+    if (!isMapPage()) _page = HomePage::MAP;   // or the radar, if there's no map here
+    return before;
+  }
+  void setPage(int page) { _page = page; }
+  bool isMapPage() const { return _page == HomePage::MAP || _page == HomePage::RADAR; }
+  bool isHidden(int page) const { return page == HomePage::MAP && !_task->hasMapHere(); }
+#endif
+
   void addToRecents(ContactInfo &contact) {
     auto p = &recent[recent_next_idx];
     recent_next_idx = (recent_next_idx + 1) % UI_RECENT_LIST_SIZE;
@@ -319,6 +340,11 @@ public:
   }
 
   int render(DisplayDriver& display) override {
+#if UI_MAP_PAGE
+    const int hidden = isHidden(HomePage::MAP);
+    if (hidden && _page == HomePage::MAP) _page = HomePage::RADAR;
+    if (isMapPage()) return _task->renderMap(display, _page - hidden, HomePage::Count - hidden, _page == HomePage::RADAR);
+#endif
     display.setColor(UIColor::title_bkg);
     display.fillRect(0, 0, display.width(), 12);
     char tmp[80];
@@ -341,7 +367,13 @@ public:
     }
     int y = 14;
     int x = display.width() / 2 - 5 * (HomePage::Count-1);
+#if UI_MAP_PAGE
+    x += 5 * hidden;
+#endif
     for (uint8_t i = 0; i < HomePage::Count; i++, x += 10) {
+#if UI_MAP_PAGE
+      if (i == HomePage::MAP && hidden) { x -= 10; continue; }
+#endif
       if (i == _page) {
         display.fillRect(x-1, y-1, 4, 4);
       } else {
@@ -701,12 +733,25 @@ public:
   }
 
   bool handleInput(char c) override {
+#if UI_MAP_PAGE
+    if (isMapPage() && _task->handleMapInput(c)) return true;
+    if (c == KEY_ENTER && _page == HomePage::FIRST) {
+      _task->startIdle();
+      return true;
+    }
+#endif
     if (c == KEY_LEFT || c == KEY_PREV) {
       _page = (_page + HomePage::Count - 1) % HomePage::Count;
+#if UI_MAP_PAGE
+      if (isHidden(_page)) _page--;
+#endif
       return true;
     }
     if (c == KEY_NEXT || c == KEY_RIGHT) {
       _page = (_page + 1) % HomePage::Count;
+#if UI_MAP_PAGE
+      if (isHidden(_page)) _page++;
+#endif
       if (_page == HomePage::RECENT) {
         _task->showAlert("Recent adverts", 800);
       }
@@ -870,6 +915,306 @@ public:
   }
 };
 
+#if UI_MAP_PAGE
+class IdleScreen : public UIScreen {
+  UITask* _task;
+public:
+  IdleScreen(UITask* task) : _task(task) { }
+  int render(DisplayDriver& display) override { return _task->renderIdle(display); }
+};
+
+#define MAP_UPDATE_MILLIS    10000
+#define PEEK_PACKET_MILLIS    9000   // how long a packet lights up the map
+#define PEEK_MAX_MILLIS      30000   // the longest time if more of them follow
+#define PEEK_PAUSE_MILLIS    10000   // and the pause after that
+#define PEEK_TRACE_MILLIS    60000   // the answer to a ping or trace
+#ifndef IDLE_MIN_MILLIVOLTS
+  #define IDLE_MIN_MILLIVOLTS 3550   // the idle show doesn't run the battery down
+#endif
+
+static void drawMapView(DisplayDriver& display, const MapView& view) {
+  static uint8_t bits[MapCanvas::W * MapCanvas::H / 8];
+  view.canvas().copyTo(bits);
+  display.setColor(UIColor::primary_txt);
+  display.drawXbm((display.width() - MapCanvas::W) / 2, (display.height() - MapCanvas::H) / 2, bits, MapCanvas::W, MapCanvas::H);
+}
+
+void UITask::updateMap() {
+  // position, also moves with GPS
+  bool valid = _sensors != NULL && (_sensors->node_lat != 0 || _sensors->node_lon != 0);
+  map_view->setPosition(valid, valid ? _sensors->node_lat : 0, valid ? _sensors->node_lon : 0, millis());
+  map_view->setMiles(_node_prefs->ui_miles);
+  map_view->setRadio(_node_prefs->tx_power_dbm, _node_prefs->freq, _node_prefs->bw, _node_prefs->sf);
+
+  if (_next_map_update != 0 && (long)(millis() - _next_map_update) < 0) return;
+  _next_map_update = millis() + MAP_UPDATE_MILLIS;
+  map_view->clearNodes();
+  ContactInfo contact;
+  ContactsIterator iter = the_mesh->startContactsIterator();
+  while (iter.hasNext(the_mesh, contact)) {
+    if (contact.gps_lat == 0 && contact.gps_lon == 0) continue;
+    map_view->addNode(contact.id.pub_key, contact.name, contact.gps_lat / 1000000.0f, contact.gps_lon / 1000000.0f, contact.lastmod,
+                      contact.type == ADV_TYPE_REPEATER || contact.type == ADV_TYPE_ROOM, contact.isFav());
+  }
+}
+
+// GPS measures how we move, and the accelerometer tells if we walk
+void UITask::updateHeading() {
+#if ENV_INCLUDE_GPS == 1
+  LocationProvider* gps = _sensors != NULL ? _sensors->getLocationProvider() : NULL;
+  map_view->setGpsOn(gps != NULL && gps->isActive());
+  if (gps != NULL) {
+    const LocationProvider::Motion m = gps->getMotion();
+    if (m.valid && m.measuredAt != _last_motion && millis() - m.measuredAt < 2000) {
+      _last_motion = m.measuredAt;
+      map_view->onMotion(m.speed, m.course, millis());
+    }
+  }
+#else
+  map_view->setGpsOn(false);
+#endif
+#ifdef UI_HAS_TAP_INPUT
+  if ((long)(millis() - _next_accel) < 0) return;
+  _next_accel = millis() + 40;
+  int x, y, z;
+  if (tap_input.readAcceleration(x, y, z)) map_view->onAccel(x, y, z, millis());
+#endif
+}
+
+bool UITask::hasMapHere() {
+  updateMap();
+  return map_view->hasMapHere();
+}
+
+// The map and the radar keep the screen on, unless the battery is low
+bool UITask::isWatchingMap() {
+  return curr == home && ((HomeScreen *) home)->isMapPage() && !isLowForIdle();
+}
+
+int UITask::renderMap(DisplayDriver& display, int page, int num_pages, bool radar) {
+  updateMap();
+  int next = map_view->renderPage(millis(), rtc_clock.getCurrentTime(), page, num_pages, radar);
+  drawMapView(display, *map_view);
+  return next;
+}
+
+int UITask::renderIdle(DisplayDriver& display) {
+  static const char* const days[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+  static const char* const months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+  updateMap();
+  uint32_t now = rtc_clock.getCurrentTime();
+  char clock[8] = "", date[16] = "";
+  if (_node_prefs->ui_show_clock && now > 1735689600UL) {   // 2025-01-01, else the clock isn't set
+    DateTime dt((uint32_t)((int64_t)now + (int64_t)(_node_prefs->tz_offset * 3600.0f)));
+    snprintf(clock, sizeof(clock), "%02d:%02d", dt.hour(), dt.minute());
+    snprintf(date, sizeof(date), "%s %d %s", days[dt.dayOfTheWeek() % 7], dt.day(), months[(dt.month() - 1) % 12]);
+  }
+  int next = map_view->renderIdle(millis(), now, clock, date, before_idle == msg_preview);
+  drawMapView(display, *map_view);
+  return next;
+}
+
+bool UITask::handleMapInput(char c) {
+  MapView::Key k = c == KEY_NEXT || c == KEY_RIGHT ? MapView::NEXT : c == KEY_PREV || c == KEY_LEFT ? MapView::PREV
+                 : c == KEY_ENTER ? MapView::ENTER : MapView::KEY_NONE;
+  return k != MapView::KEY_NONE && map_view->onKey(k, millis());
+}
+
+void UITask::startIdle() {
+  if (curr != idle) before_idle = curr;
+  setCurrScreen(idle);
+}
+
+void UITask::stopIdle() {
+  if (curr == idle) setCurrScreen(before_idle);
+}
+
+bool UITask::isLowForIdle() {
+  static unsigned long next_check = 0;
+  static bool low = false;
+  if ((long)(millis() - next_check) >= 0) {
+    uint16_t mv = getBattMilliVolts();
+    // the voltage recovers a bit when the screen is off, that's not enough to start again
+    low = mv > 0 && mv < IDLE_MIN_MILLIVOLTS + (low ? 100 : 0) && !board.isExternalPowered();
+    next_check = millis() + 30000;
+  }
+  return low;
+}
+
+void UITask::idleLoop() {
+  if (_display == NULL) return;
+  if (_preview_at != 0 && (long)(millis() - _preview_at) >= 0) {   // now the text of the message
+    _preview_at = 0;
+    _preview_over_map = _peek_until == 0;
+    if (_peek_until != 0) endPeek();
+    setCurrScreen(msg_preview);
+    if (!_display->isOn()) _display->turnOn(_node_prefs->ui_max_partial);
+    _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+  }
+  if (_peek_until != 0) {
+    _auto_off = millis() + 1000;
+    if (_peek_trace && map_view->traceState() == MapView::NO_TRACE) {   // there was no answer, or it's closed
+      _peek_trace = false;
+      if ((long)(_peek_until - millis()) > 3000) _peek_until = millis() + 3000;
+    }
+    if ((long)(millis() - _peek_until) >= 0) {
+      endPeek();
+      _display->turnOff();
+    }
+  }
+  if (_node_prefs->ui_idle == 2 && curr != splash) {
+    if (!_display->isOn() && !isLowForIdle()) {
+      if (!isWatchingMap()) startIdle();
+      _display->turnOn(_node_prefs->ui_max_partial);
+      _next_refresh = 0;
+    }
+  }
+  if (!_display->isOn()) return;
+  _last_lit = millis();
+  if (_peek_until == 0 && isWatchingMap()) _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+  if (curr == idle) {
+    if (isLowForIdle()) {
+      stopIdle();
+      _display->turnOff();
+    }
+  } else if (_node_prefs->ui_idle == 2 && curr != splash && _node_prefs->ui_auto_off_delay == 0) {
+    if (millis() > _auto_off + 60000 && !isLowForIdle()) startIdle();   // the screen never turns off, so after a minute
+  }
+}
+
+void UITask::onTraceSent(uint32_t tag, uint8_t flags, const uint8_t* path_hashes, uint8_t path_len, uint32_t est_timeout) {
+  const int hash_size = 1 << (flags & 3);
+  if (path_len < hash_size) return;
+  _trace_tag = tag;
+  _trace_sent = true;
+  updateMap();
+  map_view->onTraceSent(path_hashes, hash_size, path_len / hash_size, est_timeout, millis());
+  ContactInfo contact;
+  ContactsIterator iter = the_mesh->startContactsIterator();
+  while (iter.hasNext(the_mesh, contact)) {
+    if (contact.type == ADV_TYPE_REPEATER || contact.type == ADV_TYPE_ROOM) map_view->addTraceName(contact.id.pub_key, contact.name);
+  }
+  showTrace();
+}
+
+void UITask::onTraceRecv(mesh::Packet* pkt, uint32_t tag, uint32_t auth_code, uint8_t flags, const uint8_t* path_snrs,
+                         const uint8_t* path_hashes, uint8_t path_len) {
+  const int hash_size = 1 << (flags & 3);
+  if (!_trace_sent || tag != _trace_tag || path_len < hash_size) return;   // others' traces can end here too
+  _trace_sent = false;
+  updateMap();
+  map_view->onTraceAnswer(path_hashes, hash_size, path_len / hash_size, path_snrs, radio_driver.getLastRSSI(), pkt->getSNR(), millis());
+  if (map_view->traceState() != MapView::NO_TRACE) showTrace();
+}
+
+// Shows the map for a while, or the radar if that's where we were. Doesn't shorten the time
+void UITask::peekMap(unsigned long duration_millis, bool for_trace) {
+  if (_display == NULL || curr == splash) return;
+  if (_peek_until == 0) {
+    if (curr == idle) stopIdle();
+    _peek_back = curr;
+    _peek_page = ((HomeScreen *) home)->openMapPage();
+    _peek_start = _peek_until = millis();
+    map_view->hideTrace(true);   // an earlier one
+    setCurrScreen(home);
+  }
+  if (for_trace) {
+    map_view->hideTrace(false);
+    _peek_trace = true;
+  }
+  const unsigned long until = millis() + duration_millis;
+  if ((long)(until - _peek_until) > 0) _peek_until = until;
+  if (_peek_until == 0) _peek_until = 1;
+  if (!_display->isOn()) _display->turnOn(_node_prefs->ui_max_partial);
+  _next_refresh = 0;
+}
+
+// Everything as before
+void UITask::endPeek() {
+  _peek_until = 0;
+  _peek_trace = false;
+  ((HomeScreen *) home)->setPage(_peek_page);
+  map_view->hideTrace(false);
+  setCurrScreen(_peek_back);
+}
+
+// Pings and traces from the app
+void UITask::showTrace() {
+  if (_display == NULL) return;
+  const bool on_map = curr == home && ((HomeScreen *) home)->isMapPage();
+  if (_peek_until == 0 && on_map && (_display->isOn() || _node_prefs->ui_idle == 0)) {
+    if (!_display->isOn()) _display->turnOn(_node_prefs->ui_max_partial);
+    _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+    _next_refresh = 0;
+  } else if (_node_prefs->ui_idle != 0) {
+    peekMap(PEEK_TRACE_MILLIS, true);
+  }
+}
+
+// Returns true if the way of a message is on the map now, so its text has to wait
+bool UITask::showMessageOnMap() {
+  if (_display == NULL || curr == splash || isLowForIdle()) return false;
+  const bool watching = _peek_until == 0 && _display->isOn() && isWatchingMap();
+  if (!watching) {
+    if (_node_prefs->ui_idle != 1 || (_peek_until == 0 && _display->isOn())) return false;
+    peekMap(PEEK_PACKET_MILLIS);
+    _peek_back = msg_preview;
+  }
+  if (!hasConnection() && _preview_at == 0) {   // else it's on the phone
+    _preview_at = millis() + map_view->packetTime() + 1500;
+    if (_preview_at == 0) _preview_at = 1;
+  }
+  return true;
+}
+
+void UITask::onPacketRecv(const mesh::Packet* pkt) {
+  const char* label;
+  const uint8_t* source = NULL;
+  switch (pkt->getPayloadType()) {
+    case PAYLOAD_TYPE_ADVERT:
+      label = "Advert";
+      // others only have a short hash of their sender
+      if (pkt->payload_len >= PUB_KEY_SIZE && (pkt->isRouteFlood() || pkt->getPathHashCount() == 0)) source = pkt->payload;
+      break;
+    case PAYLOAD_TYPE_GRP_TXT:
+    case PAYLOAD_TYPE_GRP_DATA:
+      label = "Channel message";
+      break;
+    case PAYLOAD_TYPE_TXT_MSG:
+      label = "Private message";
+      break;
+    case PAYLOAD_TYPE_ACK:
+      label = "Receipt";
+      break;
+    case PAYLOAD_TYPE_TRACE:
+      label = "Trace";
+      break;
+    case PAYLOAD_TYPE_REQ:
+    case PAYLOAD_TYPE_ANON_REQ:
+      label = "Request";
+      break;
+    case PAYLOAD_TYPE_RESPONSE:
+      label = "Response";
+      break;
+    case PAYLOAD_TYPE_PATH:
+      label = "Path";
+      break;
+    default:
+      label = "Data";
+  }
+  updateMap();   // the screen may have been off for long
+  // only flood packets have the way they came, others the way they still have to go
+  map_view->onPacket(label, source, pkt->path, pkt->isRouteFlood() ? pkt->getPathHashCount() : 0, pkt->getPathHashSize(), millis(),
+                     radio_driver.getLastRSSI(), pkt->getSNR());
+
+  if (_node_prefs->ui_idle != 1 || _display == NULL || curr == splash || isLowForIdle()) return;
+  if (_peek_until != 0 ? millis() - _peek_start < PEEK_MAX_MILLIS - PEEK_PACKET_MILLIS
+                       : !_display->isOn() && (_last_lit == 0 || millis() - _last_lit >= PEEK_PAUSE_MILLIS)) {
+    peekMap(PEEK_PACKET_MILLIS);
+  }
+}
+#endif
+
 void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
                    BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date)
 {
@@ -913,6 +1258,12 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   splash = new SplashScreen(this, ver, build_date);
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
+#if UI_MAP_PAGE
+  map_view = new MapView();
+  map_view->openMap((const uint8_t *) MAP_FLASH_ADDR, MAP_FLASH_SIZE);
+  idle = new IdleScreen(this);
+  before_idle = home;
+#endif
   setCurrScreen(splash);
 }
 
@@ -956,9 +1307,15 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, from.name, text);
-  setCurrScreen(msg_preview);
+#if UI_MAP_PAGE
+  const bool on_map = showMessageOnMap();
+  if (!on_map) _preview_over_map = false;
+#else
+  const bool on_map = false;
+#endif
+  if (!on_map) setCurrScreen(msg_preview);
 
-  if (_display != NULL) {
+  if (_display != NULL && !on_map) {
     if (!_display->isOn() && !hasConnection()) {
       _display->turnOn(_node_prefs->ui_max_partial);
     }
@@ -979,9 +1336,15 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, channel_details.name, text);
-  setCurrScreen(msg_preview);
+#if UI_MAP_PAGE
+  const bool on_map = showMessageOnMap();
+  if (!on_map) _preview_over_map = false;
+#else
+  const bool on_map = false;
+#endif
+  if (!on_map) setCurrScreen(msg_preview);
 
-  if (_display != NULL) {
+  if (_display != NULL && !on_map) {
     if (!_display->isOn() && !hasConnection()) {
       _display->turnOn(_node_prefs->ui_max_partial);
     }
@@ -999,6 +1362,17 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 void UITask::onQueueSizeChanged(int msgcount) {
   _msgcount = msgcount;
   if (msgcount == 0) {
+#if UI_MAP_PAGE
+    _preview_at = 0;   // it was read on the phone
+    if (_peek_until != 0) {
+      _peek_back = home;
+      return;
+    }
+    if (curr == idle) {   // don't interrupt it
+      before_idle = home;
+      return;
+    }
+#endif
     gotoHomeScreen();
   }
 }
@@ -1041,6 +1415,9 @@ void UITask::userLedHandler() {
 }
 
 void UITask::setCurrScreen(UIScreen* c) {
+#if UI_MAP_PAGE
+  if (curr == idle && c != idle) map_view->leaveIdle();
+#endif
   curr = c;
   _next_refresh = 100;
 }
@@ -1180,8 +1557,14 @@ void UITask::loop() {
 #ifdef UI_HAS_TAP_INPUT
   if (isButtonPressed()) _last_btn_down = millis();
   bool disp_on = _display != NULL && _display->isOn();
-  int taps = tap_input.check(_node_prefs->ui_double_tap || _node_prefs->ui_triple_tap,
-                             disp_on && _node_prefs->ui_triple_tap);
+  bool use_accel = _node_prefs->ui_double_tap || _node_prefs->ui_triple_tap;
+#if UI_MAP_PAGE
+  use_accel = use_accel || isWatchingMap();   // also for the compass
+#endif
+  int taps = tap_input.check(use_accel, disp_on && _node_prefs->ui_triple_tap);
+#if UI_MAP_PAGE
+  if (isWatchingMap()) updateHeading();
+#endif
   if (c == 0 && millis() - _last_btn_down > 750) {   // pressing a button also shakes the device
     if (taps == 2 && _node_prefs->ui_double_tap) {
       c = checkDisplayOn(KEY_NEXT);   // same as a button click
@@ -1237,6 +1620,23 @@ void UITask::loop() {
 #endif
 #endif
 
+#if UI_MAP_PAGE
+  if (c != 0 && _peek_until != 0) {
+    if (!map_view->isTraceShown()) {         // stay on the map, and consume the event. Else it closes the trace
+      _peek_until = 0;
+      _peek_trace = false;
+      map_view->hideTrace(false);
+      c = 0;
+    }
+  }
+  if (c != 0 && curr == idle) {
+    stopIdle();   // consumes the event
+    c = 0;
+    _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+  }
+  idleLoop();
+#endif
+
   if (c != 0 && curr) {
     curr->handleInput(c);
     _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;   // extend auto-off timer
@@ -1253,7 +1653,11 @@ void UITask::loop() {
   if (curr) curr->poll();
 
   if (_display != NULL && _display->isOn()) {
-    if (millis() >= _next_refresh && curr) {
+    bool can_draw = true;
+#ifdef UI_HAS_TAP_INPUT
+    can_draw = !tap_input.isCounting();   // animations would hide taps
+#endif
+    if (millis() >= _next_refresh && curr && can_draw) {
       _display->startFrame();
       int delay_millis = curr->render(*_display);
       if (millis() < _alert_expiry) {  // render alert popup
@@ -1269,9 +1673,16 @@ void UITask::loop() {
       } else {
         _next_refresh = millis() + delay_millis;
       }
+#ifdef UI_HAS_TAP_INPUT
+      tap_input.poll();
+#endif
       _display->endFrame();
     }
-    if (_node_prefs->ui_auto_off_delay > 0) {
+    bool auto_off = _node_prefs->ui_auto_off_delay > 0;
+#if UI_MAP_PAGE
+    if (curr == idle) auto_off = false;
+#endif
+    if (auto_off) {
 #ifdef KEEP_DISPLAY_ON_USB
       // Opt-in: refresh the auto-off deadline while externally powered, so the
       // timer counts from the moment external power is removed. Off by default
@@ -1281,7 +1692,20 @@ void UITask::loop() {
         _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
       }
 #endif
-      if (millis() > _auto_off) {
+      bool expired = millis() > _auto_off;
+#if UI_MAP_PAGE
+      if (expired && curr == msg_preview && _preview_over_map) {   // back to watching it
+        _preview_over_map = false;
+        setCurrScreen(home);
+        _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+        expired = false;
+      }
+      if (expired && _node_prefs->ui_idle == 2 && curr != splash && !isLowForIdle()) {
+        startIdle();   // instead of turning it off
+        expired = false;
+      }
+#endif
+      if (expired) {
         if (_node_prefs->ui_auto_off_blank &&
               !(_node_prefs->ui_auto_off_keep_msgs 
                           && curr == msg_preview)) { 

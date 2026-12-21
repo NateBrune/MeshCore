@@ -26,6 +26,10 @@ class RakLocationProvider : public LocationProvider {
         fix.acquiredAt = millis();
         fix.valid = true;
         _lastFix = fix;
+        if (_driver.getNewMotion(_motion.speed, _motion.course)) {
+            _motion.measuredAt = millis();
+            _motion.valid = true;
+        }
     }
 
 public:
@@ -66,6 +70,10 @@ public:
 
     LastFix getLastFix() const override {
         return _useI2c ? _lastFix : _nmea.getLastFix();
+    }
+
+    Motion getMotion() const override {
+        return _useI2c ? _motion : _nmea.getMotion();
     }
 
     long getTimestamp() override {

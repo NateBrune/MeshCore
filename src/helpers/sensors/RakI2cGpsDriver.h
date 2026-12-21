@@ -12,6 +12,7 @@ class RakI2cGpsDriver : public GpsDriver {
     uint8_t _powerPin = 0;
     bool _detected = false;
     bool _started = false;
+    uint32_t _motionTime = 0;
     bool _pvtSeen = false;   // a NAV-PVT has been received since boot
 
     bool probeRak12500(uint8_t powerPin) {
@@ -111,6 +112,16 @@ public:
     long getLongitude() { return _gnss.getLongitude(2) / 10; }
     long getAltitude() { return _gnss.getAltitude(2); }
     long getSatellites() { return _gnss.getSIV(2); }
+    // Speed and course from the last NAV-PVT, if it's a new one. Doesn't talk to the module
+    bool getNewMotion(float& speed, float& course) {
+        if (!_pvtSeen || _gnss.packetUBXNAVPVT == NULL) return false;
+        const auto& pvt = _gnss.packetUBXNAVPVT->data;
+        if (pvt.iTOW == _motionTime) return false;
+        _motionTime = pvt.iTOW;
+        speed = pvt.gSpeed * 0.001f;           // mm/s
+        course = pvt.headMot * 1.74533e-7f;    // 1/100000 degrees
+        return true;
+    }
     // Not getUnixEpoch(): it indexes its day tables with the module's year and month unchecked.
     // 0 (no time; RakLocationProvider then leaves the clock alone) for a date or time out of range.
     long getTimestamp() {
