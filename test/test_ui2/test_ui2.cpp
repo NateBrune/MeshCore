@@ -1433,7 +1433,7 @@ TEST(Ui2Hardening, BatteryAcrossTheMillisWrap) {
     EXPECT_GT(b.hoursLeft(), 1) << start;
     EXPECT_GE(b.long_n, 3) << start;
     MapCanvas c;
-    for (int p : { 0, 2, 3 }) drawBattery(c, b, p, ms, secs);   // page 1: see DISABLED_BatteryGraphLabelsFit
+    for (int p = 0; p < 4; p++) drawBattery(c, b, p, ms, secs);
   }
 }
 
@@ -1453,7 +1453,7 @@ TEST(Ui2Hardening, BatteryWithRtcJumps) {
       b.tick(ms, secs, (int)v, j % 2 == 0);
     }
     MapCanvas c;
-    for (int p : { 0, 2, 3 }) drawBattery(c, b, p, ms, secs);   // page 1: see DISABLED_BatteryGraphLabelsFit
+    for (int p = 0; p < 4; p++) drawBattery(c, b, p, ms, secs);
   }
   EXPECT_LE(b.num_charges, +Battery::CHARGES);
   EXPECT_EQ(clips, clipped) << "text off the screen";
@@ -1542,11 +1542,11 @@ TEST(Ui2Time, ClockTextAtEveryMinute) {
   EXPECT_EQ(clips, clipped) << "text off the screen";
 }
 
-// ---- found by the tests above, kept here, disabled until they're fixed. See test/HARDENING_FINDINGS.md
+// ---- found by the tests above, fixed. See test/HARDENING_FINDINGS.md
 
-// Distance and direction to a position across the date line: the longitudes aren't wrapped, so it goes the long
-// way round the earth
-TEST(Ui2Hardening, DISABLED_VectorToAcrossTheDateLine) {   // bug: 2.2 km east comes out as 40000 km west
+// Distance and direction to a position across the date line: the short way round, not 40000 km the other way.
+// And far away, along the great circle: never more than half the earth
+TEST(Ui2Hardening, VectorToAcrossTheDateLine) {
   Here h;
   h.valid = true; h.lat = 0; h.lon = 179.99f;
   float km, deg;
@@ -1557,11 +1557,24 @@ TEST(Ui2Hardening, DISABLED_VectorToAcrossTheDateLine) {   // bug: 2.2 km east c
   vectorTo(h, 0, 179.99f, km, deg);
   EXPECT_NEAR(km, 2.2f, 0.2f);
   EXPECT_NEAR(deg, -90, 5);
+  h.lat = 39.95f; h.lon = -75.16f;   // Philadelphia
+  vectorTo(h, 51.5f, -0.12f, km, deg);   // London: 5700 km, setting off to the north east
+  EXPECT_NEAR(km, 5700, 60);
+  EXPECT_NEAR(deg, 51, 3);
+  vectorTo(h, -39.95f, 104.84f, km, deg);   // the far side of the earth
+  EXPECT_NEAR(km, 20015, 30);
+  for (float lat = -90; lat <= 90; lat += 15) {
+    for (float lon = -180; lon <= 180; lon += 10) {
+      vectorTo(h, lat, lon, km, deg);
+      ASSERT_LE(km, 20016) << lat << "," << lon;
+      ASSERT_LE(fabsf(deg), 180) << lat << "," << lon;
+    }
+  }
 }
 
 // The charge that was going on when the RTC got set (from the app or GPS, after starting with no time) goes on.
-// Its length is counted in RTC seconds, so it jumps by years
-TEST(Ui2Hardening, DISABLED_ChargeLengthAfterTheRtcIsSet) {   // bug: minutes jump to 21810
+// Its length is counted in millis, so it doesn't jump by years with the RTC
+TEST(Ui2Hardening, ChargeLengthAfterTheRtcIsSet) {
   Battery b;
   uint32_t ms = 1000, secs = 0;   // no time yet
   float v = 3700;
@@ -1573,11 +1586,13 @@ TEST(Ui2Hardening, DISABLED_ChargeLengthAfterTheRtcIsSet) {   // bug: minutes ju
   }
   ASSERT_GE(b.num_charges, 1);
   EXPECT_LE(b.charges[0].minutes, 65) << "an hour of charging";
+  EXPECT_GE(b.charges[0].minutes, 55) << "an hour of charging";
+  EXPECT_NEAR((double)b.charges[0].start, 1700000000.0 - 30 * 60, 120) << "started half an hour before the time was set";
 }
 
-// The graph of the last half hour has the change in mV beside it, at x = 99: three digits and a sign don't fit.
-// An hour of ordinary use (36 mV down) is enough
-TEST(Ui2Hardening, DISABLED_BatteryGraphLabelsFit) {   // bug: "-19mV" runs off the right edge
+// The graph of the last half hour has the change in mV beside it, right of the graph: it fits, with or without
+// the unit. An hour of ordinary use (36 mV down), then fast charging
+TEST(Ui2Hardening, BatteryGraphLabelsFit) {
   const int clips = clipped;
   Battery b;
   uint32_t ms = 1000, secs = 1700000000u;
@@ -1591,9 +1606,9 @@ TEST(Ui2Hardening, DISABLED_BatteryGraphLabelsFit) {   // bug: "-19mV" runs off 
 }
 
 // Text at the left edge is moved right by leftPad() when its first glyph reaches left of its spot ("t" in bold,
-// "j" and "y" in the small font). leftPad() looks at the first byte only, so a name that starts with an emoji or
-// another letter the fonts don't have loses a column. And the name on the home screen has no leftPad() at all
-TEST(Ui2Hardening, DISABLED_NamesAtTheLeftEdgeStayWhole) {   // bug: first column cut off
+// "j" and "y" in the small font). That's the first glyph drawn, after bytes the fonts don't have (an emoji), and
+// the name on the home screen gets it too
+TEST(Ui2Hardening, NamesAtTheLeftEdgeStayWhole) {
   const int clips = clipped;
   MapCanvas c;
   Inbox in;
@@ -1606,14 +1621,20 @@ TEST(Ui2Hardening, DISABLED_NamesAtTheLeftEdgeStayWhole) {   // bug: first colum
   EXPECT_EQ(clips, clipped) << "home screen";
 }
 
-// Moscow and Minsk are 3 hours ahead all year, without summer time; they're in the box for Europe, so they get
-// Eastern European time with summer time: 2 in winter
-TEST(Ui2Time, DISABLED_ZoneOfMoscowAndMinsk) {   // bug: an hour off half of the year
+// Moscow and Minsk are 3 hours ahead all year, without summer time, though they're in the box for Europe.
+// Their neighbours to the west keep Eastern European time, with summer time
+TEST(Ui2Time, ZoneOfMoscowAndMinsk) {
   const uint32_t winter = 1766318400UL, summer = 1752580800UL;
   EXPECT_EQ(autoZone(55.75f, 37.62f, winter), 3);   // Moscow
   EXPECT_EQ(autoZone(55.75f, 37.62f, summer), 3);
   EXPECT_EQ(autoZone(53.9f, 27.57f, winter), 3);    // Minsk
   EXPECT_EQ(autoZone(53.9f, 27.57f, summer), 3);
+  const float east[][2] = { { 60.17f, 24.94f }, { 62.6f, 29.76f }, { 59.44f, 24.75f }, { 59.38f, 28.19f }, { 56.95f, 24.1f },
+                            { 55.87f, 26.53f }, { 54.69f, 25.28f }, { 50.45f, 30.52f }, { 49.84f, 24.03f }, { 49.99f, 36.23f } };
+  for (const auto& p : east) {   // Helsinki, Joensuu, Tallinn, Narva, Riga, Daugavpils, Vilnius, Kyiv, Lviv, Kharkiv
+    EXPECT_EQ(autoZone(p[0], p[1], winter), 2) << p[0] << "," << p[1];
+    EXPECT_EQ(autoZone(p[0], p[1], summer), 3) << p[0] << "," << p[1];
+  }
 }
 
 int main(int argc, char** argv) {

@@ -524,8 +524,15 @@ inline float autoZone(float lat, float lon, uint32_t utc) {
     eu = true;
     if (lon < -6.2f || (lat > 49.9f && lon < 1.8f)) z = 0;   // Portugal, Ireland and Britain
     else if (lon < 22.5f) z = 1;
-    else if (lat < 42 && lon > 26) { z = 3; eu = false; }    // Turkey
-    else z = 2;
+    else {
+      const int a = (int)(lat * 10), o = (int)(lon * 10);   // tenths of a degree, smaller than float compares
+      if ((a < 420 && o > 260)                                                  // Turkey
+          || (o > 282 && a > 524 && !(a > 604 && o < 316))                    // Russia, not eastern Finland
+          || (a > 513 && a < 562 && o > 232 && o < 328 && (a < 539 || o > 268)
+              && !(a > 557 && o < 282))) {                                      // Belarus, not Lithuania, Latvia
+        z = 3; eu = false;   // all year, without summer time
+      } else z = 2;
+    }
   }
   if (z < -12) z = -12;
   if (z > 14) z = 14;
@@ -629,11 +636,18 @@ struct Here {
   bool miles = false;
 };
 
+// Along the great circle, the short way round (across the date line too): haversine, and the bearing at the start
+// in a form that stays accurate over a few metres
 inline void vectorTo(const Here& h, float lat, float lon, float& km, float& deg) {
-  const float dy = (lat - h.lat) * 110.574f;
-  const float dx = (lon - h.lon) * 111.320f * cosf(h.lat * 0.0174533f);
-  km = sqrtf(dx * dx + dy * dy);
-  deg = atan2f(dx, dy) * 57.2958f;
+  const float R = 0.0174533f, p1 = h.lat * R, p2 = lat * R;
+  float dl = lon - h.lon;
+  if (dl > 180) dl -= 360;
+  else if (dl < -180) dl += 360;
+  dl *= R;
+  const float sp = sinf((p2 - p1) / 2), sl = sinf(dl / 2), c1 = cosf(p1), c2 = cosf(p2);
+  const float a = sp * sp + c1 * c2 * sl * sl;
+  km = 12742 * atan2f(sqrtf(a), sqrtf(a < 1 ? 1 - a : 0));   // atan2f, not asinf: that's already in the firmware
+  deg = atan2f(sinf(dl) * c2, sinf(p2 - p1) + 2 * sinf(p1) * c2 * sl * sl) / R;
 }
 
 inline int whereLine(MapCanvas& c, int x, int y, const Here& h, float lat, float lon, int mode = MapCanvas::SET) {
@@ -677,7 +691,7 @@ inline void drawHome(MapCanvas& c, const HomeInfo& h) {
   char name[24];
   strncpy(name, h.name, sizeof(name) - 1); name[sizeof(name) - 1] = 0;
   fitText(font_small, name, 80);
-  c.text(font_small, 0, 8, name);
+  c.text(font_small, MapCanvas::leftPad(font_small, name), 8, name);
   battery(c, 127, 1, h.batt);
   int x = 111;
   if (h.gps) { c.rect(x - 4, 1, 4, 4); c.rect(x - 3, 5, 2, 3); x -= 7; }
