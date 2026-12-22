@@ -1166,6 +1166,439 @@ static void onClip(const char* s, int x, int y) {
   if (clipped++ < 20) fprintf(stderr, "off the screen: \"%s\" at x=%d y=%d\n", s, x, y);
 }
 
+// ---------------------------------------------------------------- hardening
+// Edge cases: nothing known, too much, odd names, time that wraps or jumps, and random packets. Each test
+// also checks that it drew no text off the screen itself, so a failure points at the test that caused it
+
+struct Rng {   // the same numbers on every machine
+  uint32_t s;
+  explicit Rng(uint32_t seed) : s(seed ? seed : 1) {}
+  uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+  int below(int n) { return (int)(next() % (uint32_t)n); }
+  float range(float a, float b) { return a + (b - a) * (next() % 100000) / 100000.0f; }
+};
+
+static int lit(const MapCanvas& c) {
+  int n = 0;
+  for (int y = 0; y < MapCanvas::H; y++) for (int x = 0; x < MapCanvas::W; x++) n += c.get(x, y);
+  return n;
+}
+
+// A minute of the idle screen, with a packet now and then. Returns how many frames had anything on them
+static int idleMinute(MapView& m, uint32_t& ms, uint32_t now, const char* clock, const char* date, int step = 50,
+                      int frames = 1200) {
+  int shown = 0;
+  for (int f = 0; f < frames; f++) {
+    ms += step;
+    if (f % 60 == 7) {
+      const uint8_t path[4] = { 1, 2, 3, (uint8_t)f };
+      const uint8_t src[4] = { 9, 0, 0, 0 };
+      m.onPacket("Advert", f % 120 == 7 ? src : NULL, path, f % 5, 1, ms, f % 2 ? -95.0f : 0, 4);
+    }
+    m.renderIdle(ms, now, clock, date, f > frames / 2);
+    shown += lit(m.canvas()) > 0;
+  }
+  return shown;
+}
+
+// The map page and the radar page, with keys pressed now and then
+static void browse(MapView& m, uint32_t& ms, uint32_t now, int seconds) {
+  for (int radar = 0; radar < 2; radar++) {
+    m.leaveIdle();
+    for (int f = 0; f < seconds * 20; f++) {
+      ms += 50;
+      if (f % 25 == 3) m.onKey(f % 75 == 3 ? MapView::ENTER : f % 75 == 28 ? MapView::NEXT : MapView::PREV, ms);
+      m.renderPage(ms, now, 1, 5, radar);
+    }
+  }
+}
+
+TEST(Hardening, EverySaverWithoutPositionClockOrMap) {
+  const int clips = clipped;
+  for (int with_nodes = 0; with_nodes < 2; with_nodes++) {
+    for (int s = 0; s < MapView::SAVER_COUNT; s++) {
+      for (int tool = 0; tool < 2; tool++) {
+        static MapView m;
+        m = MapView();
+        if (with_nodes) for (int i = 0; i < 6; i++) add(m, i + 1, 0, "Node", 40 + i * 0.01f, -75 - i * 0.01f, i % 2);
+        m.setSaver((uint8_t)s);
+        m.setLiveTool(tool);
+        uint32_t ms = 1000;
+        m.liveReset(ms);
+        const int shown = idleMinute(m, ms, 0, "", "");
+        m.nextInTour(ms);
+        m.renderIdle(ms += 50, 0, "", "", false);
+        // the live screensaver may stay dark until there's something to show; all others draw something
+        if (s != MapView::SAVER_LIVE && s != MapView::SAVER_LIVE_RADAR) EXPECT_GT(shown, 600) << "saver " << s;
+        m.leaveIdle();
+        EXPECT_FALSE(m.hasMapHere());
+      }
+    }
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Places the nodes for one of the cases below. Returns how many were offered
+static int placeNodes(MapView& m, int kind, Rng& r) {
+  m.clearNodes();
+  int n = 0;
+  auto put = [&](float lat, float lon, bool fav = false) {
+    const uint8_t key[4] = { (uint8_t)(n * 7), (uint8_t)(n * 13 + 1), (uint8_t)n, (uint8_t)(n >> 8) };
+    char name[16];
+    snprintf(name, sizeof(name), "N%d", n);
+    m.addNode(key, name, lat, lon, 1700000000u - n * 600, n % 3 != 0, fav);
+    n++;
+  };
+  switch (kind) {
+    case 0: break;                                                                  // none
+    case 1: for (int i = 0; i < MapView::MAX_NODES + 60; i++) put(40 + r.range(-0.3f, 0.3f), -75 + r.range(-0.4f, 0.4f)); break;
+    case 2: for (int i = 0; i < MapView::MAX_NODES + 4; i++) put(40.02f, -75.01f); break;   // all on one spot
+    case 3: for (int i = 0; i < MapView::MAX_NODES; i++) put(40, -75); break;               // where we are
+    case 4:                                                                         // the other side of the world
+      put(-40, 105); put(90, 0); put(-90, 0); put(0, 180); put(0, -180); put(40, 105); put(-40, -75); put(89.99f, 179.99f);
+      put(40.001f, -75); put(49, -75);   // and one 1000 km north
+      break;
+    case 5: for (int i = 0; i < MapView::MAX_NODES + 30; i++) put(40 + r.range(-2, 2), -75 + r.range(-2, 2), true); break;   // all favourites
+    case 6: for (int i = 0; i < MapView::MAX_NODES + 30; i++) put(r.range(-90, 90), r.range(-180, 180), i % 2); break;    // anywhere
+  }
+  return n;
+}
+
+static const uint8_t ALL_SAVERS[] = { MapView::SAVER_RADAR, MapView::SAVER_NAMES, MapView::SAVER_CLOCK, MapView::SAVER_LIVE_RADAR,
+                                      MapView::SAVER_SHOW, MapView::SAVER_TOUR, MapView::SAVER_LIVE, MapView::SAVER_STATUS };
+
+// One case of placeNodes(), with and without our position: every screensaver for a while, then both pages
+static void nodesOnEveryView(int kind) {
+  for (int pos = 0; pos < 2; pos++) {
+    static MapView m;
+    m = MapView();
+    Rng r(kind * 10 + pos + 1);
+    if (pos) m.setPosition(true, 40, -75, 0);
+    m.setRadio(22, 910.525f, 62.5f, 7);
+    const int offered = placeNodes(m, kind, r);
+    EXPECT_LE(m.numNodes(), +MapView::MAX_NODES);
+    EXPECT_EQ(m.numNodes(), offered < +MapView::MAX_NODES ? offered : +MapView::MAX_NODES) << kind;
+    for (int i = 1; i < m.numNodes(); i++) EXPECT_LE(m.node(i - 1).dist, m.node(i).dist) << kind;
+    for (int i = 0; i < m.numNodes(); i++) EXPECT_TRUE(std::isfinite(m.node(i).dist) && std::isfinite(m.node(i).dir)) << kind;
+    uint32_t ms = 1000;
+    for (uint8_t s : ALL_SAVERS) {
+      m.setSaver(s);
+      m.liveReset(ms);
+      idleMinute(m, ms, 1700000000u, "12:34", "Mon 21 Dec", 100, 600);
+      m.leaveIdle();
+    }
+    browse(m, ms, 1700000000u, 8);
+    EXPECT_TRUE(std::isfinite(m.likelyRange()) && std::isfinite(m.clearRange()));
+  }
+}
+
+TEST(Hardening, NoneManyAndPiledUpNodesOnEveryView) {
+  const int clips = clipped;
+  for (int kind : { 0, 1, 2, 3, 5 }) nodesOnEveryView(kind);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// The radar with the details: with nodes all in one spot, or right where we are, the beam still goes round
+TEST(Hardening, RadarBeamWithNodesInOneSpot) {
+  const int clips = clipped;
+  for (int kind : { 2, 3 }) {
+    static MapView m;
+    m = MapView();
+    Rng r(kind);
+    m.setPosition(true, 40, -75, 0);
+    placeNodes(m, kind, r);
+    m.setSaver(MapView::SAVER_RADAR);
+    uint32_t ms = 1000;
+    uint8_t first[1024], now[1024];
+    m.renderIdle(ms, 1700000000u, "", "", false);
+    m.canvas().copyTo(first);
+    int changed = 0;
+    for (int f = 0; f < 1200; f++) {   // two minutes
+      m.renderIdle(ms += 100, 1700000000u, "", "", false);
+      m.canvas().copyTo(now);
+      changed += memcmp(first, now, sizeof(now)) != 0;
+      memcpy(first, now, sizeof(now));
+    }
+    EXPECT_GT(changed, 100) << "the beam stood still, case " << kind;
+    m.leaveIdle();
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+static const char* const ODD_NAMES[] = {
+  "",
+  " ",
+  "     ",
+  "A name that is exactly twenty-seven",            // 35
+  "WWWWWWWWWWWWWWWWWWWWWWWWWWW",                    // 27 wide letters
+  "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+  " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+  "%s%s%n%d%x",
+  "\xC3\xA9t\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x93\xA1 caf\xC3\xA9",   // UTF-8
+  "\x80\x81\xFE\xFF\xC0\xC1",                                      // not even UTF-8
+  "\t\n\r\x01\x1F\x7F",                                            // control characters
+  "a\x7F" "b c\x1B[31m",
+  "  leading and trailing  ",
+  "MMMMMMMMMMMMMMMMMMMMMMMMMM@",
+  "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+};
+static const int NUM_ODD = sizeof(ODD_NAMES) / sizeof(ODD_NAMES[0]);
+
+// The name of the chosen node at the top of the page slides through with ticker(), clipped at x = 0 on purpose. The
+// clip check can't tell that from a mistake when the clip is the left edge of the screen, so that one is let through
+static void onClipButTicker(const char* s, int x, int y) {
+  if (y == 9 && x <= 0 && MapCanvas::textWidth(font_bold, s) > MapCanvas::W) return;
+  onClip(s, x, y);
+}
+
+TEST(Hardening, OddNamesAreCleanedAndFitEverywhere) {
+  MapCanvas::clipHook() = &onClipButTicker;
+  const int clips = clipped;
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < NUM_ODD; i++) {
+    const uint8_t key[4] = { (uint8_t)(0xA0 + i), (uint8_t)i, 1, 2 };
+    m.addNode(key, ODD_NAMES[i], 40 + 0.004f * (i + 1) * cosf(i), -75 + 0.005f * (i + 1) * sinf(i), 1700000000u, i % 2, i % 4 == 0);
+  }
+  ASSERT_EQ(NUM_ODD, m.numNodes());
+  for (int i = 0; i < m.numNodes(); i++) {
+    const char* s = m.node(i).name;
+    const size_t len = strlen(s);
+    EXPECT_GT(len, 0u) << i;
+    EXPECT_LT(len, sizeof(m.node(i).name));
+    EXPECT_NE(' ', s[0]) << s;
+    EXPECT_NE(' ', s[len - 1]) << s;
+    for (size_t k = 0; k < len; k++) {
+      EXPECT_TRUE(s[k] >= 32 && s[k] <= 126) << "byte " << (int)(uint8_t)s[k] << " in a name";
+      if (k) EXPECT_FALSE(s[k] == ' ' && s[k - 1] == ' ') << s;
+    }
+  }
+  // packet labels are names too
+  uint32_t ms = 1000;
+  for (int i = 0; i < NUM_ODD; i++) {
+    const uint8_t path[2] = { (uint8_t)(0xA0 + (i + 1) % NUM_ODD), (uint8_t)(0xA0 + i) };
+    m.onPacket(ODD_NAMES[i], NULL, path, 2, 1, ms += 3000, -90, 3);
+    m.renderPage(ms + 100, 1700000000u, 0, 1);
+  }
+  for (int s = 0; s < MapView::SAVER_COUNT; s++) {
+    m.setSaver((uint8_t)s);
+    m.liveReset(ms);
+    idleMinute(m, ms, 1700000000u, "23:59", "Wed 31 Dec", 100, 600);
+    m.nextInTour(ms);
+    m.leaveIdle();
+  }
+  // every node close up, on the map page and on the radar page
+  for (int radar = 0; radar < 2; radar++) {
+    m.leaveIdle();
+    m.onKey(MapView::NEXT, ms);   // from another page
+    m.renderPage(ms += 50, 1700000000u, 1, 5, radar);
+    m.onKey(MapView::ENTER, ms);
+    for (int i = 0; i < NUM_ODD + 2; i++) {
+      for (int f = 0; f < 80; f++) m.renderPage(ms += 50, 1700000000u, 1, 5, radar);   // names slide by
+      m.onKey(MapView::NEXT, ms);
+    }
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+  MapCanvas::clipHook() = &onClip;
+}
+
+TEST(Hardening, CleanNameKeepsToItsBuffer) {
+  char big[64];
+  for (size_t size = 1; size <= 8; size++) {
+    for (int i = 0; i < NUM_ODD; i++) {
+      memset(big, 'Z', sizeof(big));
+      MapView::cleanName(big, size, ODD_NAMES[i]);
+      EXPECT_LT(strlen(big), size);
+      for (size_t k = size; k < sizeof(big); k++) ASSERT_EQ('Z', big[k]) << "wrote past " << size << " bytes";
+    }
+  }
+}
+
+// From half a minute before the 49-day wrap of millis() to half a minute after it
+TEST(Hardening, MillisWrapOnEveryScreen) {
+  const int clips = clipped;
+  for (int s = 0; s < MapView::SAVER_COUNT; s++) {
+    static MapView m;
+    m = MapView();
+    m.setPosition(true, 40, -75, 0xFFFF0000u);
+    for (int i = 0; i < 6; i++) add(m, i + 1, 0, "Node", 40 + 0.01f * (i + 1), -75 + 0.01f * i);
+    m.setSaver((uint8_t)s);
+    uint32_t ms = 0xFFFFFFFFu - 30000;
+    m.liveReset(ms);
+    const int shown = idleMinute(m, ms, 1700000000u, "12:00", "Mon 1 Jan");
+    if (s != MapView::SAVER_LIVE && s != MapView::SAVER_LIVE_RADAR) EXPECT_GT(shown, 600) << "saver " << s;
+    m.leaveIdle();
+    ms = 0xFFFFFFFFu - 10000;
+    browse(m, ms, 1700000000u, 10);
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Live across the wrap: a packet just before it is news, shown twice and then done; one just after it too
+TEST(Hardening, LiveAcrossTheMillisWrap) {
+  for (uint32_t packet_at : { 0xFFFFFF00u, 0xFFFFFFFFu, 0x00000010u }) {
+    static MapView m;
+    m = MapView();
+    m.setPosition(true, 40, -75, 0);
+    for (int i = 0; i < 5; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.01f);
+    m.setSaver(MapView::SAVER_LIVE_RADAR);
+    uint32_t ms = 0xFFFFFFFFu - 6000;
+    m.liveReset(ms);
+    EXPECT_FALSE(m.livePending());
+    while ((int32_t)(packet_at - ms) > 0) m.renderIdle(ms += 50, 1000, "12:00", "Mon 1 Jan", false);
+    EXPECT_GE(m.liveQuietFor(ms), 5000u);
+    EXPECT_LT(m.liveQuietFor(ms), 60000u) << "quiet for days after the wrap";
+    const uint8_t path[3] = { 1, 2, 3 };
+    m.onPacket("Advert", NULL, path, 3, 1, ms, -90, 5);
+    EXPECT_TRUE(m.livePending()) << packet_at;
+    m.renderIdle(ms += 50, 1000, "12:00", "Mon 1 Jan", false);
+    EXPECT_FALSE(m.livePending());
+    uint32_t shown = 0;
+    while (m.liveQuietFor(ms) == 0 && shown < 60000) { m.renderIdle(ms += 100, 1000, "12:00", "Mon 1 Jan", false); shown += 100; }
+    EXPECT_GT(shown, 4000u) << packet_at;
+    EXPECT_LT(shown, 20000u) << packet_at;
+    EXPECT_LT(m.liveQuietFor(ms), 1000u);
+    m.leaveIdle();
+  }
+}
+
+// A trace that's started just before the wrap fails after its timeout, not at once and not never
+TEST(Hardening, TraceTimeoutAcrossTheMillisWrap) {
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "a", 40.02f, -75);
+  const uint8_t one[1] = { 1 };
+  const uint32_t t0 = 0xFFFFFC00u;
+  m.onTraceSent(one, 1, 1, 3000, t0);
+  m.renderPage(t0 + 1000, 1000, 1, 5);
+  EXPECT_EQ(MapView::WAITING, m.traceState());
+  m.renderPage(t0 + 3500, 1000, 1, 5);   // past the wrap
+  EXPECT_EQ(MapView::FAILED, m.traceState());
+  m.renderPage(t0 + 3500 + 3300, 1000, 1, 5);
+  EXPECT_EQ(MapView::NO_TRACE, m.traceState());
+}
+
+// The clock of the device may go back (set from the app) or jump ahead by a year (GPS after a long time off)
+TEST(Hardening, RtcJumpsWhileShowing) {
+  const int clips = clipped;
+  static const uint32_t nows[] = { 1700000000u, 1700003600u, 1600000000u, 0, 1, 1700000000u + 366u * 86400u, 0xFFFFFFFFu, 1700000000u };
+  for (int s = 0; s < MapView::SAVER_COUNT; s++) {
+    static MapView m;
+    m = MapView();
+    m.setPosition(true, 40, -75, 0);
+    for (int i = 0; i < 6; i++) {
+      const uint8_t key[4] = { (uint8_t)(i + 1), 0, 0, 0 };
+      m.addNode(key, "Node", 40 + 0.01f * (i + 1), -75 + 0.01f * i, i == 0 ? 0 : i == 1 ? 0xFFFFFFFFu : 1700000000u - i * 1000, true);
+    }
+    m.setSaver((uint8_t)s);
+    uint32_t ms = 1000;
+    for (uint32_t now : nows) idleMinute(m, ms, now, "09:41", "Tue 2 Jan", 100, 150);
+    m.leaveIdle();
+    for (uint32_t now : nows) browse(m, ms, now, 1);
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Random paths: hash sizes 0 to 5, up to 70 hops, keys that share their first bytes, with and without our position
+TEST(Hardening, FuzzPackets) {
+  const int clips = clipped;
+  static uint8_t path[70 * 5 + 8];
+  for (int round = 0; round < 6; round++) {
+    static MapView m;
+    m = MapView();
+    Rng r(1234 + round);
+    const bool pos = round % 2 == 0;
+    if (pos) m.setPosition(true, 40, -75, 0);
+    m.setRadio(22, 910.525f, 62.5f, 7);
+    for (int i = 0; i < (round < 4 ? 60 : MapView::MAX_NODES + 10); i++) {   // few distinct first bytes: hashes collide
+      const uint8_t key[4] = { (uint8_t)r.below(round < 2 ? 4 : 16), (uint8_t)r.below(3), (uint8_t)r.below(2), (uint8_t)r.next() };
+      m.addNode(key, "relay", round == 5 ? r.range(-90, 90) : 40 + r.range(-0.2f, 0.2f), round == 5 ? r.range(-180, 180) : -75 + r.range(-0.2f, 0.2f),
+                1700000000u, r.below(4) != 0, r.below(10) == 0);
+    }
+    uint32_t ms = round == 3 ? 0xFFFFFFFFu - 100000 : 1000;
+    for (int i = 0; i < 4000; i++) {
+      const int hops = r.below(71), hash = r.below(6);
+      for (size_t k = 0; k < sizeof(path); k++) path[k] = (uint8_t)(r.below(3) ? r.below(16) : r.next());
+      uint8_t src[4] = { (uint8_t)r.below(16), (uint8_t)r.below(3), (uint8_t)r.below(2), (uint8_t)r.next() };
+      const float rssi = r.below(3) ? -r.range(40, 140) : 0, snr = r.range(-25, 15);
+      ms += r.below(800);
+      m.onPacket(r.below(5) ? "Channel message" : "", r.below(2) ? src : NULL, path, hops, hash, ms, rssi, snr);
+      ASSERT_LE(m.lastWayLength(), +MapView::MAX_ROUTE);
+      ASSERT_GE(m.lastWayLength(), 0);
+      if (!pos) ASSERT_LE(m.lastWayLength(), +MapView::MAX_ROUTE);
+      if (r.below(4) == 0) m.onHeardUs(path, hash, r.range(-20, 15), ms);
+      if (i % 7 == 0) m.renderPage(ms, 1700000000u, 1, 5, i % 14 == 0);
+      if (i % 11 == 0) {
+        m.setSaver((uint8_t)r.below(MapView::SAVER_COUNT));
+        m.renderIdle(ms, 1700000000u, "12:00", "Mon 1 Jan", false);
+        m.leaveIdle();
+      }
+      if (i % 500 == 0) {
+        m.onTraceSent(path, hash, hops, 2000, ms);
+        if (hops) m.onTraceAnswer(path, hash, hops, path, -100, 3, ms + 500);
+      }
+    }
+    EXPECT_GT(m.packetCount(), 0u);
+    EXPECT_TRUE(std::isfinite(m.likelyRange()) && std::isfinite(m.clearRange()));
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// ---- found by the tests above, kept here, disabled until they're fixed. See test/HARDENING_FINDINGS.md
+
+// Live starts after a long time without packets: the old ones aren't news. liveReset() compares times as signed
+// differences, so packets more than 24.8 days older than the reset look like they came after it
+TEST(Hardening, DISABLED_LiveResetAfter25DaysIgnoresOldPackets) {   // bug: old packets come back as news
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < 5; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.01f);
+  const uint8_t path[3] = { 1, 2, 3 };
+  m.onPacket("Old", NULL, path, 3, 1, 1000, -90, 5);
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  for (uint32_t later : { 3600000u, 20u * 86400000u, 25u * 86400000u, 40u * 86400000u }) {
+    m.liveReset(1000 + later);
+    EXPECT_FALSE(m.livePending()) << later / 86400000.0 << " days later";
+  }
+}
+
+// Nodes on the other side of the world (a contact whose last position is from a trip, or a node far away
+// heard through the mesh): the radar's details and the show's "farthest node" can't fit five digits of km
+TEST(Hardening, DISABLED_FarNodesFitOnEveryView) {   // bug: "10000 km" and more runs off the right edge
+  const int clips = clipped;
+  for (int kind : { 4, 6 }) nodesOnEveryView(kind);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Distances come from a flat map at the middle latitude, which is fine nearby but makes the far side of the world
+// up to 10 % farther than it can be (half the earth's circumference is 20015 km)
+TEST(Hardening, DISABLED_DistancesStayBelowHalfTheEarth) {   // bug: up to 21927 km
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "antipode", -40, 105);
+  add(m, 2, 0, "pole", -90, 0);
+  add(m, 3, 0, "date line", 0, 180);
+  for (int i = 0; i < m.numNodes(); i++) EXPECT_LE(m.node(i).dist, 20040000.0f) << m.node(i).name;
+}
+
+// The show: the farthest node's scene is up when the contacts change and none with a position are left
+TEST(Hardening, DISABLED_ShowSurvivesNodesGoingAwayDuringTheFarthestNode) {   // bug: reads nodes[-1]
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  m.setSaver(MapView::SAVER_SHOW);
+  uint32_t ms = 1000;
+  for (int f = 0; f < 4000; f++) {   // over three minutes: every scene comes up
+    m.clearNodes();
+    if (f % 2 == 0) for (int i = 0; i < 5; i++) add(m, i + 1, 0, "N", 40.01f + i * 0.01f, -75);   // gone every other frame
+    m.renderIdle(ms += 50, 1700000000u, "12:00", "Mon 1 Jan", false);
+  }
+  m.leaveIdle();
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   MapCanvas::clipHook() = &onClip;

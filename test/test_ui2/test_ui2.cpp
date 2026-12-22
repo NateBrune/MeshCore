@@ -977,7 +977,7 @@ struct MemFile {
   std::vector<uint8_t> b;
   size_t at = 0;
   size_t write(const void* p, size_t n) { b.insert(b.end(), (const uint8_t*)p, (const uint8_t*)p + n); return n; }
-  int read(void* p, size_t n) { n = std::min(n, b.size() - at); memcpy(p, b.data() + at, n); at += n; return (int)n; }
+  int read(void* p, size_t n) { n = std::min(n, b.size() - at); if (n) memcpy(p, b.data() + at, n); at += n; return (int)n; }
 };
 
 TEST(Ui2Store, InboxAndRepliesLastARestart) {
@@ -1157,6 +1157,463 @@ TEST(Ui2Inbox, ChannelNamesGetOneHash) {
 static int clipped = 0;
 static void onClip(const char* s, int x, int y) {
   if (clipped++ < 20) fprintf(stderr, "off the screen: \"%s\" at x=%d y=%d\n", s, x, y);
+}
+
+// ---------------------------------------------------------------- hardening
+// Edge cases: full and overfull lists, damaged files, odd names, time that wraps or jumps. Each test also checks
+// that it drew no text off the screen itself, so a failure points at the test that caused it
+
+struct Rng {   // the same numbers on every machine
+  uint32_t s;
+  explicit Rng(uint32_t seed) : s(seed ? seed : 1) {}
+  uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+  int below(int n) { return (int)(next() % (uint32_t)n); }
+};
+
+static void keyOf(int i, uint8_t* key) { for (int k = 0; k < 6; k++) key[k] = (uint8_t)(i * 31 + k * 7 + (i >> 3)); }
+
+// Every row of the inbox and every conversation in it, at every scroll position
+static void drawAll(MapCanvas& c, const Inbox& in, uint32_t now, const Here& here = Here()) {
+  Inbox::Row rows[UI2_MAX_ROWS];
+  const int n = in.rows(rows, UI2_MAX_ROWS);
+  for (int sel = 0; sel <= n + 1; sel++) { drawInbox(c, in, sel, now); drawInbox(c, in, sel, now, sel - 0.5f); }
+  for (int r = 0; r < n; r++) {
+    const Msg m = in.chatOf(rows[r]);
+    const int size = in.chatSize(m);
+    for (int k = 0; k <= size; k++) drawChat(c, in, m, k, now, here, 0, -1, k == 0);
+    char b[24];
+    statusText(m, b, sizeof(b));
+    Ring ring;
+    chatRing(ring, m.name, true);
+    drawRing(c, ring);
+  }
+}
+
+TEST(Ui2Hardening, FullInboxWithEveryKindOfRow) {
+  const int clips = clipped;
+  Inbox in;
+  MapCanvas c;
+  char t[40];
+  for (int i = 0; i < UI2_INBOX_SIZE * 3; i++) {   // all from someone else: as many conversations as there's room for
+    uint8_t key[6];
+    keyOf(i, key);
+    snprintf(t, sizeof(t), "message %d", i);
+    in.add(i % 7 == 0, key, i % 7 == 0 ? "chan" : "Someone", t, 1700000000u + i, (uint8_t)(i % 4 ? i : 0xFF), i % 5 == 0 ? SENDING : RECEIVED);
+  }
+  EXPECT_EQ(in.count(), UI2_INBOX_SIZE);
+  for (int i = 0; i < UI2_MAX_CHANS + 10; i++) in.addChannel((uint8_t)(200 + i), "A channel with a very long name");
+  for (int i = 0; i < UI2_MAX_FAVS + 10; i++) { uint8_t key[6]; keyOf(1000 + i, key); in.addFav(key, "A favourite with a long name"); }
+  EXPECT_EQ(in.num_chans, UI2_MAX_CHANS);
+  EXPECT_EQ(in.num_favs, UI2_MAX_FAVS);
+  Inbox::Row rows[UI2_MAX_ROWS];
+  const int n = in.rows(rows, UI2_MAX_ROWS);
+  EXPECT_LE(n, UI2_MAX_ROWS);
+  EXPECT_GE(n, UI2_MAX_FAVS + UI2_MAX_CHANS);
+  for (int r = 0; r < n; r++) {
+    const int kinds = (rows[r].at >= 0) + (rows[r].fav >= 0) + (rows[r].chan >= 0);
+    EXPECT_EQ(kinds, 1) << "row " << r;
+    if (rows[r].at >= 0) EXPECT_LT(rows[r].at, in.count());
+    if (rows[r].fav >= 0) EXPECT_LT(rows[r].fav, in.num_favs);
+    if (rows[r].chan >= 0) EXPECT_LT(rows[r].chan, in.num_chans);
+  }
+  int idx[UI2_INBOX_SIZE];
+  EXPECT_LE(in.chats(idx, UI2_INBOX_SIZE), UI2_INBOX_SIZE);
+  EXPECT_LE(in.unread(), in.count());
+  drawAll(c, in, 1700100000u);
+  in.readAll();
+  EXPECT_EQ(in.unread(), 0);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// rows() and chats() never write more than they're given room for
+TEST(Ui2Hardening, RowsKeepToTheirRoom) {
+  Inbox in;
+  for (int i = 0; i < UI2_INBOX_SIZE + 3; i++) { uint8_t key[6]; keyOf(i, key); in.add(false, key, "x", "y", i, 0, RECEIVED); }
+  for (int i = 0; i < UI2_MAX_CHANS; i++) in.addChannel((uint8_t)i, "c");
+  for (int i = 0; i < UI2_MAX_FAVS; i++) { uint8_t key[6]; keyOf(500 + i, key); in.addFav(key, "f"); }
+  for (int max = 0; max <= UI2_MAX_ROWS; max++) {
+    Inbox::Row rows[UI2_MAX_ROWS + 4];
+    for (auto& r : rows) r.at = r.chan = r.fav = 0x5A5A;
+    const int n = in.rows(rows, max);
+    EXPECT_LE(n, max);
+    EXPECT_GE(n, 0);
+    for (int k = max; k < UI2_MAX_ROWS + 4; k++) ASSERT_EQ(rows[k].at, 0x5A5A) << "wrote row " << k << " with room for " << max;
+    int idx[UI2_INBOX_SIZE + 4];
+    for (auto& v : idx) v = -77;
+    const int c = in.chats(idx, max < UI2_INBOX_SIZE ? max : UI2_INBOX_SIZE);
+    EXPECT_LE(c, max);
+    for (int k = c; k < UI2_INBOX_SIZE + 4; k++) ASSERT_EQ(idx[k], -77);
+  }
+  EXPECT_EQ(in.rows(nullptr, 0), 0);
+  EXPECT_EQ(in.rows(nullptr, -5), 0);
+}
+
+static MemFile savedInbox(int messages, int learned) {
+  Inbox in;
+  Replies r;
+  for (int i = 0; i < messages; i++) {
+    uint8_t key[6];
+    keyOf(i % 9, key);
+    char t[48];
+    snprintf(t, sizeof(t), "message %d at 39.95210,-75.16420", i);
+    in.add(i % 4 == 0, key, i % 4 ? "Maya" : "Public", t, 1000 + i, 2, i % 3 == 0 ? SENDING : RECEIVED);
+  }
+  for (int i = 0; i < learned; i++) { char t[16]; snprintf(t, sizeof(t), "reply %d", i); r.learn(t); }
+  MemFile f;
+  EXPECT_TRUE(store::save(f, in, r));
+  return f;
+}
+
+TEST(Ui2Hardening, StoreLoadRejectsWrongHeaders) {
+  MemFile good = savedInbox(5, 2);
+  auto load = [](MemFile f, Inbox& in, Replies& r) { f.at = 0; return store::load(f, in, r); };
+  Inbox in;
+  Replies r;
+  ASSERT_TRUE(load(good, in, r));
+  EXPECT_EQ(in.count(), 5);
+  EXPECT_EQ(r.n, 2);
+  MemFile bad = good;
+  bad.b[0] ^= 1;   // magic
+  EXPECT_FALSE(load(bad, in, r));
+  bad = good;
+  const uint16_t sizes[] = { 0, 1, (uint16_t)(sizeof(Msg) - 1), (uint16_t)(sizeof(Msg) + 1), 0xFFFF };
+  for (uint16_t size : sizes) {
+    memcpy(bad.b.data() + 4, &size, 2);
+    EXPECT_FALSE(load(bad, in, r)) << size;
+  }
+  bad = good;
+  const uint16_t counts[] = { UI2_INBOX_SIZE + 1, 0x7FFF, 0xFFFF };
+  for (uint16_t n : counts) {
+    memcpy(bad.b.data() + 6, &n, 2);
+    EXPECT_FALSE(load(bad, in, r)) << n;
+  }
+  // more messages than were written: the end comes early
+  bad = good;
+  const uint16_t more = 6;
+  memcpy(bad.b.data() + 6, &more, 2);
+  EXPECT_FALSE(load(bad, in, r));
+  MemFile empty;
+  EXPECT_FALSE(load(empty, in, r));
+  // more learned replies than there's room for: the rest is left out
+  bad = good;
+  bad.b[4 + 2 + 2 + 5 * sizeof(Msg)] = 200;
+  for (int i = 0; i < 200 * Replies::LEN; i++) bad.b.push_back((uint8_t)('a' + i % 26));
+  Replies many;
+  EXPECT_TRUE(load(bad, in, many));
+  EXPECT_LE(many.n, +Replies::LEARNED);
+  for (int i = 0; i < many.count(); i++) EXPECT_LT(strlen(many.at(i)), (size_t)Replies::LEN);
+}
+
+// Cut off anywhere: no crash, and what it loaded is whole
+TEST(Ui2Hardening, StoreLoadSurvivesBeingCutAnywhere) {
+  const int clips = clipped;
+  MemFile good = savedInbox(UI2_INBOX_SIZE, Replies::LEARNED);
+  MapCanvas c;
+  for (size_t len = 0; len <= good.b.size(); len++) {
+    MemFile cut;
+    cut.b.assign(good.b.begin(), good.b.begin() + len);
+    Inbox in;
+    Replies r;
+    const bool ok = store::load(cut, in, r);
+    if (!ok) in.clear();   // as UITask does
+    EXPECT_LE(in.count(), UI2_INBOX_SIZE);
+    EXPECT_LE(r.n, +Replies::LEARNED);
+    if (len % 97 == 0) drawAll(c, in, 5000);
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// A file of any bytes, behind a header that looks right: whatever the fields say, it draws and nothing breaks
+TEST(Ui2Hardening, StoreLoadSurvivesAnyBytes) {
+  const int clips = clipped;
+  MapCanvas c;
+  Rng rng(42);
+  Here here;
+  here.valid = true; here.lat = 39.95f; here.lon = -75.16f;
+  for (int round = 0; round < 300; round++) {
+    MemFile f;
+    const size_t len = rng.below(3) == 0 ? rng.below(64) : rng.below((int)(8 + 6 * sizeof(Msg) + 300));
+    for (size_t i = 0; i < len; i++) f.b.push_back((uint8_t)rng.next());
+    if (round % 2) {   // a header that's right
+      const uint32_t magic = store::MAGIC;
+      const uint16_t size = sizeof(Msg), n = (uint16_t)rng.below(7);
+      if (f.b.size() < 8) f.b.resize(8);
+      memcpy(f.b.data(), &magic, 4);
+      memcpy(f.b.data() + 4, &size, 2);
+      memcpy(f.b.data() + 6, &n, 2);
+    }
+    Inbox in;
+    Replies r;
+    if (!store::load(f, in, r)) { in.clear(); continue; }
+    EXPECT_LE(in.count(), UI2_INBOX_SIZE);
+    for (int i = 0; i < in.count(); i++) {
+      EXPECT_LT(strlen(in.at(i).name), sizeof(in.at(i).name));
+      EXPECT_LT(strlen(in.at(i).text), sizeof(in.at(i).text));
+      EXPECT_NE(in.at(i).status, SENDING);
+    }
+    drawAll(c, in, rng.next(), round % 4 == 1 ? here : Here());
+    in.expire(rng.next());
+    for (int i = 0; i < r.count(); i++) drawPicker(c, "#test", r, i);
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Names and texts of any kind: too long, every letter there is, UTF-8, bytes that aren't text, nothing at all
+TEST(Ui2Hardening, OddNamesAndTextsInTheInbox) {
+  const int clips = clipped;
+  static const char* const odd[] = {
+    "", " ", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+    "%s%s%n%d", "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x93\xA1", "\x80\x81\xFE\xFF", "\t\n\r\x01\x7F",
+    "Jo: ", ": : : :", "WWWWWWWWWWWWWWWWWWWWWW: hello", "SOS! 89.99999,-179.99999", "-90.00000,180.00000 x",
+    "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM",
+  };
+  const int num = sizeof(odd) / sizeof(odd[0]);
+  Inbox in;
+  MapCanvas c;
+  for (int i = 0; i < num; i++) {
+    for (int j = 0; j < num; j += 3) {
+      uint8_t key[6];
+      keyOf(i, key);
+      in.add(i % 2, key, odd[i], odd[j], 1700000000u + i * 60 + j, (uint8_t)j, j % 4 == 0 ? DELIVERED : RECEIVED);
+    }
+    in.addChannel((uint8_t)(100 + i), odd[i]);
+    uint8_t key[6];
+    keyOf(300 + i, key);
+    in.addFav(key, odd[i]);
+  }
+  Here here;
+  here.valid = true; here.lat = 39.95f; here.lon = -75.16f; here.heading = 10;
+  drawAll(c, in, 1700100000u);
+  drawAll(c, in, 1700100000u, here);
+  for (int i = 0; i < num; i++) {
+    Replies r;
+    r.learn(odd[i]);
+    for (int k = 0; k < r.count(); k++) drawPicker(c, odd[i], r, k);
+    drawSending(c, odd[i], odd[(i + 1) % num], 1000, 2500);
+    Ring ring;   // the items are always words of ours, only the title is a name
+    chatRing(ring, odd[i], i % 2);
+    drawRing(c, ring);
+    HomeInfo h;   // the date is always made by UITask, short
+    h.name = odd[i]; h.fav = odd[(i + 2) % num]; h.date = "Wed 31 Dec"; h.hour = 12; h.batt = 50;
+    drawHome(c, h);
+    char b[UI2_TEXT_LEN];
+    chatTitle(b, sizeof(b), true, odd[i]);
+    EXPECT_LT(strlen(b), sizeof(b));
+    float lat, lon;
+    findPosition(odd[i], lat, lon);
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Waiting for an ACK while millis() wraps: it gives up after its time, not before and not 49 days later
+TEST(Ui2Hardening, AckTimeoutAcrossTheMillisWrap) {
+  for (uint32_t sent : { 0xFFFFFFFFu - 1000, 0xFFFFFFFFu, 0x7FFFFFFFu, 0u }) {
+    Inbox in;
+    Msg& m = in.add(false, MAYA, "Maya", "hi", 1, 0xFF, SENDING);
+    m.ack = 5;
+    m.ack_until = sent + 30000;
+    EXPECT_FALSE(in.expire(sent)) << sent;
+    EXPECT_FALSE(in.expire(sent + 29999)) << sent;
+    EXPECT_TRUE(in.expire(sent + 30000)) << sent;
+    EXPECT_EQ(in.at(0).status, NO_ACK);
+  }
+}
+
+// The battery over the wrap of millis(): no gap, no jump, the same as anywhere else
+TEST(Ui2Hardening, BatteryAcrossTheMillisWrap) {
+  for (uint32_t start : { 1000u, 0xFFFFFFFFu - 1800000u }) {
+    Battery b;
+    uint32_t ms = start, secs = 1700000000u;
+    float v = 3950;
+    for (int i = 0; i < 12 * 60; i++) { ms += 5000; secs += 5; v -= 0.05f; b.tick(ms, secs, (int)v, false); }
+    EXPECT_EQ(b.state, Battery::DRAINING) << start;
+    EXPECT_GE(b.n, Battery::N - 1) << start;
+    EXPECT_LT(b.rate(), -1) << start;
+    EXPECT_GT(b.hoursLeft(), 1) << start;
+    EXPECT_GE(b.long_n, 3) << start;
+    MapCanvas c;
+    for (int p : { 0, 2, 3 }) drawBattery(c, b, p, ms, secs);   // page 1: see DISABLED_BatteryGraphLabelsFit
+  }
+}
+
+// RTC jumps while charging and draining (set from the app or GPS): it goes on, and draws
+TEST(Ui2Hardening, BatteryWithRtcJumps) {
+  const int clips = clipped;
+  static const uint32_t jumps[] = { 0, 1700000000u, 1000, 1700000000u + 366u * 86400u, 0xFFFFFFF0u, 5 };
+  Battery b;
+  uint32_t ms = 1000;
+  float v = 3700;
+  for (int j = 0; j < 6; j++) {
+    uint32_t secs = jumps[j];
+    for (int i = 0; i < 12 * 20; i++) {
+      ms += 5000; secs += 5;
+      v += j % 2 ? -0.1f : 0.4f;
+      if (v > 4190) v = 4190;
+      b.tick(ms, secs, (int)v, j % 2 == 0);
+    }
+    MapCanvas c;
+    for (int p : { 0, 2, 3 }) drawBattery(c, b, p, ms, secs);   // page 1: see DISABLED_BatteryGraphLabelsFit
+  }
+  EXPECT_LE(b.num_charges, +Battery::CHARGES);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// ---- the time
+
+TEST(Ui2Time, AutoZoneAnywhere) {
+  const uint32_t times[] = { 0, 1766318400u, 1752580800u, 0xFFFFFFFFu };
+  for (uint32_t t : times) {
+    for (float lat = -90; lat <= 90; lat += 7.5f) {
+      for (float lon = -180; lon <= 180; lon += 2.5f) {
+        const float z = autoZone(lat, lon, t);
+        ASSERT_GE(z, -12) << lat << "," << lon;
+        ASSERT_LE(z, 14) << lat << "," << lon;
+        ASSERT_EQ(z, (int)z);
+        // the zone of the longitude, give or take summer time and the zones of Europe
+        ASSERT_LE(fabsf(z - lon / 15), 3.6f) << lat << "," << lon << " at " << t;
+      }
+    }
+  }
+  EXPECT_EQ(autoZone(0, 180, 1766318400u), 12);
+  EXPECT_EQ(autoZone(0, -180, 1766318400u), -12);
+  EXPECT_EQ(autoZone(90, 0, 1766318400u), 0);
+  EXPECT_EQ(autoZone(-90, 0, 1752580800u), 0);
+  EXPECT_EQ(autoZone(0, 179.9f, 1766318400u), 12);
+  EXPECT_EQ(autoZone(0, -179.9f, 1766318400u), -12);
+}
+
+// Around new year, in places with summer time, it's always winter: 31 Dec 23:59:59 and 1 Jan 00:00 in UTC
+// and in local time, for many years
+TEST(Ui2Time, AutoZoneAtTheTurnOfTheYear) {
+  struct Place { float lat, lon; int winter; } places[] = { { 39.95f, -75.16f, -5 }, { 34.05f, -118.24f, -8 }, { 51.5f, -0.12f, 0 },
+                                                           { 48.86f, 2.35f, 1 }, { 60.17f, 24.94f, 2 }, { 41.88f, -87.63f, -6 } };
+  for (int y = 1971; y <= 2105; y++) {
+    const int64_t midnight = (int64_t)daysFromCivil(y, 1, 1) * 86400;
+    for (const Place& p : places) {
+      for (int64_t d : { -3600 * 14, -86400, -1, 0, 1, 3600 * 14, 86400 }) {
+        const int64_t t = midnight + d;
+        if (t < 0 || t > 0xFFFFFFFFLL) continue;
+        ASSERT_EQ(autoZone(p.lat, p.lon, (uint32_t)t), p.winter) << y << " " << d << " at " << p.lat << "," << p.lon;
+      }
+    }
+    // and in the middle of July, summer time
+    const uint32_t july = (uint32_t)((int64_t)daysFromCivil(y, 7, 15) * 86400 + 43200);
+    ASSERT_EQ(autoZone(39.95f, -75.16f, july), -4) << y;
+    ASSERT_EQ(autoZone(48.86f, 2.35f, july), 2) << y;
+  }
+}
+
+TEST(Ui2Time, ClockTextAtEveryMinute) {
+  const int clips = clipped;
+  MapCanvas c;
+  Status st;
+  for (int h12 = 0; h12 < 2; h12++) {
+    for (int hour = 0; hour < 24; hour++) {
+      for (int minute = 0; minute < 60; minute++) {
+        char b[10];   // as big as UITask has it
+        clockText(b, sizeof(b), hour, minute, h12);
+        const size_t len = strlen(b);
+        if (h12) {
+          ASSERT_TRUE(len == 6 || len == 7) << b;
+          const int shown = atoi(b);
+          ASSERT_EQ(shown, hour % 12 ? hour % 12 : 12) << b;
+          ASSERT_STREQ(b + len - 2, hour < 12 ? "am" : "pm") << b;
+          ASSERT_EQ(atoi(strchr(b, ':') + 1), minute) << b;
+        } else {
+          ASSERT_EQ(len, 5u) << b;
+          ASSERT_EQ(atoi(b), hour);
+          ASSERT_EQ(atoi(b + 3), minute);
+        }
+        if (minute % 7 == 0 || minute == 59) {
+          HomeInfo h;
+          h.hour = hour; h.minute = minute; h.h12 = h12; h.date = "Wed 31 Dec"; h.batt = 100; h.name = "WWWWWWWWWWWWWWWWWWWW";
+          h.gps = h.ble = h.quiet = true;
+          drawHome(c, h);
+          st.clock = b; st.date = "Wed 31 Dec";
+          drawStatus(c, st);
+        }
+      }
+    }
+  }
+  char small[4];
+  clockText(small, sizeof(small), 12, 59, true);   // cut, not past the end
+  EXPECT_EQ(strlen(small), 3u);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// ---- found by the tests above, kept here, disabled until they're fixed. See test/HARDENING_FINDINGS.md
+
+// Distance and direction to a position across the date line: the longitudes aren't wrapped, so it goes the long
+// way round the earth
+TEST(Ui2Hardening, DISABLED_VectorToAcrossTheDateLine) {   // bug: 2.2 km east comes out as 40000 km west
+  Here h;
+  h.valid = true; h.lat = 0; h.lon = 179.99f;
+  float km, deg;
+  vectorTo(h, 0, -179.99f, km, deg);
+  EXPECT_NEAR(km, 2.2f, 0.2f);
+  EXPECT_NEAR(deg, 90, 5);
+  h.lon = -179.99f;
+  vectorTo(h, 0, 179.99f, km, deg);
+  EXPECT_NEAR(km, 2.2f, 0.2f);
+  EXPECT_NEAR(deg, -90, 5);
+}
+
+// The charge that was going on when the RTC got set (from the app or GPS, after starting with no time) goes on.
+// Its length is counted in RTC seconds, so it jumps by years
+TEST(Ui2Hardening, DISABLED_ChargeLengthAfterTheRtcIsSet) {   // bug: minutes jump to 21810
+  Battery b;
+  uint32_t ms = 1000, secs = 0;   // no time yet
+  float v = 3700;
+  for (int i = 0; i < 12 * 60; i++) {   // an hour on USB, the time set half way
+    ms += 5000; secs += 5;
+    if (i == 12 * 30) secs = 1700000000u;
+    v += 0.3f;
+    b.tick(ms, secs, (int)v, true);
+  }
+  ASSERT_GE(b.num_charges, 1);
+  EXPECT_LE(b.charges[0].minutes, 65) << "an hour of charging";
+}
+
+// The graph of the last half hour has the change in mV beside it, at x = 99: three digits and a sign don't fit.
+// An hour of ordinary use (36 mV down) is enough
+TEST(Ui2Hardening, DISABLED_BatteryGraphLabelsFit) {   // bug: "-19mV" runs off the right edge
+  const int clips = clipped;
+  Battery b;
+  uint32_t ms = 1000, secs = 1700000000u;
+  float v = 3950;
+  for (int i = 0; i < 12 * 60; i++) { ms += 5000; secs += 5; v -= 0.05f; b.tick(ms, secs, (int)v, false); }
+  MapCanvas c;
+  for (int p = 0; p < 4; p++) drawBattery(c, b, p, ms, secs);
+  for (int i = 0; i < 12 * 60; i++) { ms += 5000; secs += 5; v += 0.5f; b.tick(ms, secs, (int)v, true); }   // charging fast
+  for (int p = 0; p < 4; p++) drawBattery(c, b, p, ms, secs);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// Text at the left edge is moved right by leftPad() when its first glyph reaches left of its spot ("t" in bold,
+// "j" and "y" in the small font). leftPad() looks at the first byte only, so a name that starts with an emoji or
+// another letter the fonts don't have loses a column. And the name on the home screen has no leftPad() at all
+TEST(Ui2Hardening, DISABLED_NamesAtTheLeftEdgeStayWhole) {   // bug: first column cut off
+  const int clips = clipped;
+  MapCanvas c;
+  Inbox in;
+  in.add(false, MAYA, "\xF0\x9F\x8C\xB2tom", "hi", 1, 2, RECEIVED);   // a tree, then "tom"
+  drawChat(c, in, in.at(0), 0, 10);
+  EXPECT_EQ(clips, clipped) << "chat header";
+  HomeInfo h;
+  h.name = "yellow-1"; h.hour = 9; h.batt = 50;
+  drawHome(c, h);
+  EXPECT_EQ(clips, clipped) << "home screen";
+}
+
+// Moscow and Minsk are 3 hours ahead all year, without summer time; they're in the box for Europe, so they get
+// Eastern European time with summer time: 2 in winter
+TEST(Ui2Time, DISABLED_ZoneOfMoscowAndMinsk) {   // bug: an hour off half of the year
+  const uint32_t winter = 1766318400UL, summer = 1752580800UL;
+  EXPECT_EQ(autoZone(55.75f, 37.62f, winter), 3);   // Moscow
+  EXPECT_EQ(autoZone(55.75f, 37.62f, summer), 3);
+  EXPECT_EQ(autoZone(53.9f, 27.57f, winter), 3);    // Minsk
+  EXPECT_EQ(autoZone(53.9f, 27.57f, summer), 3);
 }
 
 int main(int argc, char** argv) {
