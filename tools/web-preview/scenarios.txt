@@ -1,0 +1,26 @@
+# Inputs that check.sh renders with mapview.wasm and with the native build, and compares byte for byte.
+# name kind [key=value ...]   kinds: page (the map page), saver, map (the map alone)
+# frames: steps of 50 ms; a frame is kept when (step % every) == every - 1. keys=step:key,... with 1 next, 2 prev,
+# 3 enter. dlat, dlon: where we are (page, saver) or the middle of the view (map), from the middle of the first area
+page_overview page frames=60 every=6
+page_zoom page frames=240 every=8 keys=40:3,100:3,160:3,200:1
+page_nodes page frames=260 every=10 keys=30:1,60:3,120:3,180:1,210:3
+page_alone page frames=200 every=10 nodes=none keys=40:3,100:3 dlat=0.01 dlon=-0.012
+page_km page frames=120 every=10 miles=0 keys=40:3,80:3 dlat=-0.02 dlon=0.02
+saver_show saver saver=0 frames=1200 every=40
+saver_tour saver saver=2 frames=700 every=35
+saver_live saver saver=3 frames=600 every=15
+saver_names saver saver=4 frames=300 every=30
+saver_clock saver saver=5 frames=200 every=40 h12=1
+saver_live_radar saver saver=7 frames=400 every=20
+live_tool saver saver=3 tool=1 frames=400 every=20
+map_13 map mpp=13
+map_15 map mpp=15 dlat=0.004
+map_24 map mpp=24 dlon=0.01
+map_45 map mpp=45
+map_45_panel map mpp=45 panel=1
+map_90 map mpp=90 dlat=-0.01
+map_250 map mpp=250 ms=3000
+map_500 map mpp=500
+map_1200 map mpp=1200 names=0
+map_far map mpp=13 dlat=0.03 dlon=0.03

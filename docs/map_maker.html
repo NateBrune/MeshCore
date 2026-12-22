@@ -5,31 +5,57 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MeshCore map maker</title>
 <style>
-:root { color-scheme: dark; --line: #2c3036; --dim: #9aa1ab; --hot: #ff7a3d; }
+:root { color-scheme: dark; --line: #2c3036; --dim: #9aa1ab; --hot: #ff7a3d; --panel: #15171a; }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: #0e0f11; color: #eceef1; font: 16px/1.5 system-ui, sans-serif; }
-main { max-width: 760px; margin: auto; padding: 28px 16px 60px; display: grid; gap: 18px; }
+main { max-width: 820px; margin: auto; padding: 28px 16px 60px; display: grid; gap: 18px; }
 h1 { margin: 0; font-size: 28px; line-height: 1.15; }
-h2 { margin: 12px 0 0; font-size: 18px; }
+h2 { margin: 14px 0 0; font-size: 18px; }
 p { margin: 0; color: var(--dim); }
-form, .row { display: flex; gap: 10px; flex-wrap: wrap; }
+form, .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 input { flex: 1 1 220px; }
-input, button { font: inherit; min-height: 46px; border-radius: 10px; border: 1px solid var(--line); background: #17191c; color: inherit; padding: 8px 14px; }
+input, button, select { font: inherit; min-height: 46px; border-radius: 10px; border: 1px solid var(--line); background: #17191c; color: inherit; padding: 8px 14px; }
 button { cursor: pointer; }
 button.go { background: var(--hot); border-color: var(--hot); color: #160a05; font-weight: 600; }
 button:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
-#screen { width: 100%; aspect-ratio: 2; background: #000; border: 10px solid #1b1d20; border-radius: 18px; touch-action: none; cursor: grab; display: block; }
 ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-li { display: flex; align-items: center; gap: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 6px 14px; }
-li button { min-height: 38px; }
-li b { flex: 1; font-weight: 600; cursor: pointer; }
+#areas li { display: flex; align-items: center; gap: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 6px 6px 6px 14px; }
+#areas li button { min-height: 38px; }
+#areas li b { flex: 1; font-weight: 600; cursor: pointer; }
+#areas li small { white-space: nowrap; }
+.dot { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 ol { margin: 0; padding-left: 22px; display: grid; gap: 6px; }
-#bar { height: 8px; border-radius: 4px; background: #22252a; overflow: hidden; }
-#bar i { display: block; height: 100%; width: 0; background: var(--hot); }
+#bar { height: 10px; border-radius: 5px; background: #22252a; overflow: hidden; display: flex; }
+#bar i { display: block; height: 100%; }
 #status { min-height: 1.5em; color: #eceef1; }
 small { color: var(--dim); }
 a { color: inherit; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; display: grid; gap: 12px; }
+#overview { width: 100%; aspect-ratio: 2.2; display: block; border-radius: 10px; background: #0b0c0e; cursor: pointer; touch-action: manipulation; }
+#tabs { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+#tabs button { min-height: 38px; padding: 4px 12px; white-space: nowrap; border-radius: 19px; }
+#tabs button[aria-pressed="true"] { background: #eceef1; color: #0e0f11; border-color: #eceef1; font-weight: 600; }
+.bezel { background: #1b1d20; border-radius: 18px; padding: 12px; box-shadow: inset 0 0 0 1px #262a2f; }
+#screen { width: 100%; aspect-ratio: 2; background: #000; display: block; touch-action: none; cursor: grab; image-rendering: pixelated; border-radius: 4px; }
+#screen:active { cursor: grabbing; }
+#controls button { min-width: 46px; }
+#zoomname { min-width: 9em; text-align: center; color: var(--dim); }
+#hint { min-height: 3em; }
+.keys button { flex: 1 1 0; white-space: nowrap; padding: 8px 10px; }
+#summary li { padding-left: 18px; position: relative; color: var(--dim); }
+#summary li::before { content: ""; position: absolute; left: 4px; top: .62em; width: 6px; height: 6px; border-radius: 50%; background: var(--hot); }
+#summary b { color: #eceef1; font-weight: 600; }
+label { color: var(--dim); display: inline-flex; gap: 8px; align-items: center; }
+.grow { flex: 1; }
+@media (max-width: 520px) {
+  main { padding-top: 18px; }
+  .bezel { padding: 6px; border-radius: 12px; }
+  #zoomname { min-width: 0; flex: 1; font-size: 14px; }
+  #zoombox, .keys { flex: 1 1 100%; }
+  #restart { flex: 1 1 100%; }
+}
 </style>
 </head>
 <body>
@@ -44,22 +70,40 @@ a { color: inherit; }
 </form>
 <div id="status" role="status"></div>
 <ul id="areas"></ul>
+<canvas id="overview" width="880" height="400" hidden aria-label="Where the areas are and how big they are. Click to look there."></canvas>
+<small id="overviewnote" hidden></small>
 
-<canvas id="screen" width="1024" height="512" aria-label="Preview of the map on a 128 by 64 screen"></canvas>
-<div class="row"><button id="in">Zoom in</button><button id="out">Zoom out</button></div>
+<section class="card" aria-label="Preview">
+  <div id="tabs" role="toolbar" aria-label="What to preview"></div>
+  <div class="bezel"><canvas id="screen" width="1024" height="512" tabindex="0" aria-label="Preview of the map on the 128 by 64 screen of the device"></canvas></div>
+  <div class="row" id="controls">
+    <span class="row" id="zoombox"><button id="out" aria-label="Zoom out">−</button><span id="zoomname"></span><button id="in" aria-label="Zoom in">+</button></span>
+    <span class="row keys grow" id="keybox" hidden><button id="prev" aria-label="Previous">◀ Prev</button><button id="enter">Enter</button><button id="next">Next ▶</button></span>
+    <button id="restart" hidden>Start over</button>
+  </div>
+  <small id="hint"></small>
+  <div class="row" id="settings">
+    <label>Distances <select id="units"><option value="mi">miles, feet</option><option value="km">km, m</option></select></label>
+    <label>Clock <select id="clock12"><option value="0">24 hours</option><option value="1">12 hours</option></select></label>
+  </div>
+  <small id="engine"></small>
+</section>
 
-<div id="bar"><i></i></div>
+<div id="bar" aria-hidden="true"></div>
 <small id="size"></small>
-<small id="found"></small>
-<button class="go" id="save" disabled>Download map</button>
+<ul id="summary" aria-label="What you'll get"></ul>
+<div class="row">
+  <label class="grow" style="flex:1 1 260px">File <input id="fname" aria-label="File name" spellcheck="false"></label>
+  <button class="go" id="save" disabled>Download map</button>
+</div>
 
 <h2>Put it on the board</h2>
 <ol>
-  <li style="display:list-item;border:0;padding:0">Connect the board by USB and press its reset button twice, quickly. It shows up as a USB drive.</li>
-  <li style="display:list-item;border:0;padding:0">Drag the downloaded <code>.uf2</code> file onto that drive. The board restarts with the new map.</li>
+  <li>Connect the board by USB and press its reset button twice, quickly. It shows up as a USB drive.</li>
+  <li>Drag the downloaded <code>.uf2</code> file onto that drive. The board restarts with the new map.</li>
 </ol>
 <p>Your firmware, contacts and messages stay as they are. A new map replaces the previous one. Only use it on nRF52840 boards whose MeshCore firmware has the map page.</p>
-<small>Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by <a href="https://openfreemap.org">OpenFreeMap</a> © <a href="https://openmaptiles.org">OpenMapTiles</a>, place search by <a href="https://photon.komoot.io">Photon</a>, well known places from <a href="https://www.wikidata.org">Wikidata</a> by way of <a href="https://qlever.dev">QLever</a>. The place you search for is sent to these services.</small>
+<small>Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, tiles by <a href="https://openfreemap.org">OpenFreeMap</a> © <a href="https://openmaptiles.org">OpenMapTiles</a>, place search by <a href="https://photon.komoot.io">Photon</a>, well known places from <a href="https://www.wikidata.org">Wikidata</a> by way of <a href="https://qlever.dev">QLever</a>. The place you search for is sent to these services. The areas you chose are kept in this browser, for your next visit. The preview runs in your browser; nothing else is sent anywhere.</small>
 </main>
 
 <script id="mapmaker">
@@ -589,37 +633,94 @@ function toUF2(data, addr = MAP_ADDR) {
 }
 </script>
 
+<script src="mapview.js"></script>
 <script>
-const $ = id => document.getElementById(id), places = [], view = { lat: 0, lon: 0, mpp: 220 };
-let areas = [], busy = false, packed = null;
+const $ = id => document.getElementById(id), places = [];
+let areas = [], busy = false, packed = null, sizes = [];
 const say = t => { $("status").textContent = t; };
+const COLORS = ["#ff7a3d", "#4cc2ff", "#9be15d", "#e07bff", "#ffd34d", "#ff5d8f", "#5de0c8", "#b0b6ff"];
+const STORE = "meshcore-map-maker";
+
+// ---- what's kept between visits: the areas and the choices of the preview
+
+const saved = (() => { try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) { return {}; } })();
+function keep() {
+  try {
+    localStorage.setItem(STORE, JSON.stringify({ places, units: $("units").value, clock12: $("clock12").value, mode, fname: fnameEdited ? $("fname").value : "" }));
+  } catch (e) { /* private mode */ }
+}
+
+// ---- the areas
+
+const km = m => m >= 10000 ? Math.round(m / 1000) : Math.round(m / 100) / 10;
+const span = m => miles() ? `${Math.round(m / 1609.34)} × ${Math.round(m / 1609.34)} mi` : `${km(m)} × ${km(m)} km`;
+const miles = () => $("units").value === "mi";
 
 async function update() {
   areas = await makeAreas(places);
   packed = areas.length ? packMap(areas) : null;
+  sizes = areas.map(a => packMap([a]).length - 32);   // about what each one takes
   const len = packed ? packed.length : 0;
-  $("bar").firstChild.style.width = Math.min(100, len / MAP_MAX * 100) + "%";
+  $("bar").replaceChildren(...areas.map((a, i) => {
+    const s = document.createElement("i");
+    s.style.width = Math.min(100, sizes[i] / MAP_MAX * 100) + "%";
+    s.style.background = COLORS[i % COLORS.length];
+    s.title = `${a.name}: ${Math.ceil(sizes[i] / 1024)} KB`;
+    return s;
+  }));
   $("size").textContent = !len ? "" : len > MAP_MAX ? "Too much for one file: remove an area."
     : `${Math.ceil(len / 1024)} of ${MAP_MAX / 1024} KB used` + (areas[0].detail > 2 ? ". Less detail, to make the areas fit." : ".");
-  const sights = [...new Set(areas.flatMap(a => a.symbols.filter(s => s.kind > PLACE && s.kind < TRAIL_NAME).slice(0, 6).map(s => s.name)))];
-  const trails = [...new Set(areas.flatMap(a => a.symbols.filter(s => s.kind === TRAIL_NAME).map(s => s.name)))].slice(0, 6);
-  $("found").textContent = [sights.length && "Places: " + sights.join(", ") + "…", trails.length && "Trails: " + trails.join(", ") + "…",
-    areas.length && failedSights.size > 0 && "Well known places could not be loaded, add the area again later to get them.",
-    areas.length && !areas[0].close && "Streets and trails don't fit with this many areas."].filter(Boolean).join(" ");
   $("save").disabled = !len || len > MAP_MAX;
-  $("areas").replaceChildren(...places.map(p => {
-    const li = document.createElement("li"), b = document.createElement("b"), x = document.createElement("button");
-    b.textContent = p.name;
-    b.onclick = () => look(p);
-    x.textContent = "Remove";
-    x.onclick = () => run(async () => { places.splice(places.indexOf(p), 1); await update(); });
-    li.append(b, x);
-    return li;
-  }));
-  draw();
+  if (!fnameEdited) $("fname").value = defaultName();
+  listAreas();
+  summarize();
+  drawOverview();
+  if (mv) mv.setMap(packed || new Uint8Array(0));
+  restart();
+  keep();
 }
 
-const look = p => { Object.assign(view, { lat: p.lat, lon: p.lon, mpp: 220 }); draw(); };
+function listAreas() {
+  $("areas").replaceChildren(...places.map((p, i) => {
+    const li = document.createElement("li"), dot = document.createElement("span"), b = document.createElement("b"), s = document.createElement("small"), x = document.createElement("button");
+    dot.className = "dot";
+    dot.style.background = COLORS[i % COLORS.length];
+    b.textContent = p.name;
+    b.title = "Look at it";
+    b.onclick = () => look(p);
+    s.textContent = sizes[i] ? `${Math.ceil(sizes[i] / 1024)} KB` : "";
+    x.textContent = "Remove";
+    x.onclick = () => run(async () => { places.splice(places.indexOf(p), 1); await update(); });
+    li.append(dot, b, s, x);
+    return li;
+  }));
+}
+
+function summarize() {
+  const out = [];
+  const add = html => { const li = document.createElement("li"); li.innerHTML = html; out.push(li); };
+  const esc = t => t.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  if (areas.length) {
+    const a = areas[0];
+    add(`<b>${areas.length === 1 ? "1 area" : areas.length + " areas"}</b>: ${areas.map(a => esc(a.name)).join("; ")}`);
+    add(`Around the middle of each: roads and water over <b>${span(2 * a.half[0] * STEP)}</b>, motorways and large water over ${span(2 * a.half[1] * STEP)}` +
+      (a.close ? `, and streets and trails, with their names, over <b>${span(2 * a.close)}</b>.` : ". No streets and trails: they don't fit with this many areas."));
+    if (a.detail > 1) add("Lines are simplified to make everything fit.");
+    const sights = [...new Set(areas.flatMap(a => a.symbols.filter(s => s.kind > PLACE && s.kind < TRAIL_NAME).slice(0, 6).map(s => s.name)))];
+    const trails = [...new Set(areas.flatMap(a => a.symbols.filter(s => s.kind === TRAIL_NAME).map(s => s.name)))].slice(0, 6);
+    const names = areas.reduce((n, a) => n + a.symbols.length, 0);
+    add(`<b>${names} names</b> of places, sights and trails` + (sights.length ? ", such as " + esc(sights.join(", ")) + "…" : "."));
+    if (trails.length) add("Trails: " + esc(trails.join(", ")) + "…");
+    if (failedSights.size > 0) add("Well known places could not be loaded, add the area again later to get them.");
+    if (packed) add(`One file of <b>${Math.ceil(packed.length / 1024)} KB</b>, of the ${MAP_MAX / 1024} KB that the board has room for.`);
+  }
+  $("summary").replaceChildren(...out);
+}
+
+const defaultName = () => !areas.length ? "" : "map-" + areas.map(a => a.name.split(",")[0]).slice(0, 2).join("-").normalize("NFD").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase() + ".uf2";
+let fnameEdited = !!saved.fname;
+$("fname").value = saved.fname || "";
+$("fname").oninput = () => { fnameEdited = $("fname").value.trim() !== ""; keep(); };
 
 async function addArea(name, lat, lon) {
   say(`Getting the map of ${name}…`);
@@ -653,14 +754,293 @@ $("here").onclick = () => run(async () => {
   await addArea("My area", +c.latitude.toFixed(2), +c.longitude.toFixed(2));
 });
 $("save").onclick = () => {
+  let name = $("fname").value.trim() || defaultName();
+  if (!/\.uf2$/i.test(name)) name += ".uf2";
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([toUF2(packed)]));
-  a.download = "map-" + areas[0].name.split(",")[0].normalize("NFD").replace(/[^A-Za-z0-9]+/g, "-").toLowerCase() + ".uf2";
+  a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
-// ---- preview, at the resolution of the device
+// ---- where the areas are: their squares, with the coarse water and motorways of the map itself
+
+let overviewBox = null;
+function drawOverview() {
+  const cv = $("overview"), g = cv.getContext("2d");
+  cv.hidden = $("overviewnote").hidden = !areas.length;
+  if (!areas.length) return;
+  const W = cv.width, H = cv.height, lat0 = areas.reduce((s, a) => s + a.lat, 0) / areas.length;
+  const mLon = M_LAT * Math.cos(lat0 * Math.PI / 180), lon0 = areas[0].lon;
+  const xy = (lat, lon) => [((lon - lon0 + 540) % 360 - 180) * mLon, (lat - lat0) * M_LAT];
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const a of areas) {
+    const [x, y] = xy(a.lat, a.lon), h = a.half[1] * STEP;
+    x0 = Math.min(x0, x - h); x1 = Math.max(x1, x + h); y0 = Math.min(y0, y - h); y1 = Math.max(y1, y + h);
+  }
+  const s = Math.min((W - 20) / (x1 - x0), (H - 20) / (y1 - y0)), ox = W / 2 - (x0 + x1) / 2 * s, oy = H / 2 + (y0 + y1) / 2 * s;
+  const px = (x, y) => [ox + x * s, oy - y * s];
+  overviewBox = { lat0, lon0, mLon, ox, oy, s };
+  g.fillStyle = "#0b0c0e";
+  g.fillRect(0, 0, W, H);
+  g.lineJoin = "round";
+  areas.forEach((a, i) => {
+    const [ax, ay] = xy(a.lat, a.lon), k = Math.cos(lat0 * Math.PI / 180) / Math.cos(a.lat * Math.PI / 180);
+    for (const f of a.features) {
+      if (f.lod !== COARSE || (f.kind !== WATER && f.kind !== MOTORWAY)) continue;
+      const st = STEP << COARSE_SHIFT;
+      g.beginPath();
+      for (const l of f.parts) l.forEach((p, j) => g[j ? "lineTo" : "moveTo"](...px(ax + p[0] * st * k, ay + p[1] * st)));
+      if (f.kind === WATER) { g.fillStyle = "#1d3446"; g.fill("evenodd"); } else { g.strokeStyle = "#3a3f46"; g.lineWidth = 1; g.stroke(); }
+    }
+  });
+  const k = W / Math.max(260, cv.clientWidth || W);   // text of the same size on small screens
+  g.font = `600 ${Math.round(14 * k)}px system-ui, sans-serif`;
+  areas.forEach((a, i) => {
+    const [x, y] = xy(a.lat, a.lon), c = COLORS[i % COLORS.length];
+    const box = (h, dash, width) => {
+      const [l, t] = px(x - h, y + h);
+      g.setLineDash(dash);
+      g.lineWidth = width;
+      g.strokeRect(l, t, 2 * h * s, 2 * h * s);
+    };
+    g.strokeStyle = c;
+    box(a.half[1] * STEP, [4, 5], 1);
+    box(a.half[0] * STEP, [], 2);
+    if (a.close) box(a.close, [], 1);
+    g.setLineDash([]);
+    const [cx, cy] = px(x, y);
+    g.fillStyle = c;
+    g.beginPath(); g.arc(cx, cy, 4 * k, 0, 7); g.fill();
+    g.fillStyle = "#eceef1";
+    g.fillText(a.name.split(",")[0], cx + 8 * k, cy - 8 * k);
+  });
+  // where the preview looks
+  const [vx, vy] = px(...xy(view.lat, view.lon));
+  g.strokeStyle = "#fff";
+  g.lineWidth = 2;
+  g.beginPath(); g.moveTo(vx - 7, vy); g.lineTo(vx + 7, vy); g.moveTo(vx, vy - 7); g.lineTo(vx, vy + 7); g.stroke();
+  $("overviewnote").textContent = `Squares: ${span(2 * areas[0].half[0] * STEP)} of roads and water` + (areas[0].close ? `, the small ones ${span(2 * areas[0].close)} of streets and trails` : "") +
+    `; dashed: motorways and large water only. The cross is where the preview looks; click to look somewhere else.`;
+}
+$("overview").onclick = e => {
+  if (!overviewBox) return;
+  const r = e.target.getBoundingClientRect(), b = overviewBox;
+  const x = ((e.clientX - r.left) * e.target.width / r.width - b.ox) / b.s, y = (b.oy - (e.clientY - r.top) * e.target.height / r.height) / b.s;
+  moveTo(b.lat0 + y / M_LAT, b.lon0 + x / b.mLon);
+};
+
+// ---- the preview
+
+// The device's own renderer (mapview.js, mapview.wasm), if it's next to this page. Else an approximation
+let mv = null, mode = saved.mode || "map", frame = null, keysPressed = [];
+const view = { lat: 0, lon: 0, zoom: 3, get mpp() { return ZOOMS[this.zoom].mpp; } };
+const ZOOMS = (window.MapViewWasm && MapViewWasm.ZOOM_STEPS) || [{ mpp: 13, name: "close-up" }, { mpp: 15, name: "place in the show" },
+  { mpp: 24, name: "node in the show" }, { mpp: 45, name: "around you" }, { mpp: 90, name: "overview, nodes close by" },
+  { mpp: 250, name: "overview, no nodes" }, { mpp: 500, name: "overview, nodes farther away" }, { mpp: 1200, name: "overview, nodes far away" }];
+const MODES = [
+  { id: "map", label: "Map", hint: "The map alone, as the device draws it under everything else, at its zoom steps. Drag to move, scroll, pinch or press + and − to zoom. Names show from 130 m per pixel down, as on the device." },
+  { id: "page", label: "Map page", hint: "The map page with made-up nodes, and you where the screen's middle was. Enter zooms in, Next and Previous choose a node, as the device's buttons do (also Enter and the arrow keys here). Drag to move where you are." },
+  { id: "show", saver: 0, label: "Show", hint: "The screensaver that shows a bit of everything, with made-up nodes and a packet every 4 seconds. Drag to move where you are." },
+  { id: "tour", saver: 2, label: "Node tour", hint: "The screensaver that visits the nodes one by one. Drag to move where you are." },
+  { id: "live", saver: 3, label: "Live", hint: "The screensaver with the way of each packet, zoomed in on it. A made-up one arrives every 4 seconds. Drag to move where you are." },
+  { id: "names", saver: 4, label: "Names", hint: "The radar screensaver with the names of the closest nodes." },
+  { id: "clock", saver: 5, label: "Clock", hint: "The clock screensaver, at your time." },
+];
+const KEYS = { next: 1, prev: 2, enter: 3 };
+
+$("units").value = saved.units || (/^en-(US|GB|LR|MM)/.test(navigator.language) ? "mi" : "km");
+$("clock12").value = saved.clock12 || (new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12 ? "1" : "0");
+$("units").onchange = $("clock12").onchange = () => { summarize(); drawOverview(); restart(); keep(); };
+
+function tabs() {
+  const list = mv ? MODES : MODES.slice(0, 1);
+  if (!list.some(m => m.id === mode)) mode = "map";
+  $("tabs").replaceChildren(...list.map(m => {
+    const b = document.createElement("button");
+    b.textContent = m.label;
+    b.setAttribute("aria-pressed", m.id === mode);
+    b.onclick = () => { mode = m.id; tabs(); restart(); keep(); };
+    return b;
+  }));
+  const m = MODES.find(m => m.id === mode);
+  $("hint").textContent = mv ? m.hint : "An approximation: the device's own renderer (mapview.wasm) isn't available here, so this is drawn differently from the device.";
+  $("zoombox").hidden = mode !== "map";
+  $("keybox").hidden = mode !== "page";
+  $("restart").hidden = mode === "map";
+}
+
+function localTime() {   // seconds since 1970, of the local time as if it were UTC, and the date as the device writes it
+  const d = new Date(), days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return { epoch: Math.floor(d.getTime() / 1000) - d.getTimezoneOffset() * 60 - 1, date: `${days[d.getDay()]} ${d.getDate()} ${months[d.getMonth()]}` };
+}
+
+// Starts what's chosen anew, from where we are now
+function restart() {
+  const m = MODES.find(m => m.id === mode);
+  $("zoomname").textContent = zoomText();
+  if (!mv) return draw();
+  mv.settings({ lat: view.lat, lon: view.lon, miles: miles(), h12: $("clock12").value === "1", packets: true, ...localTime() });
+  mv.setNodes(MapViewWasm.SAMPLE_NODES);
+  keysPressed = [];
+  if (m.saver !== undefined) mv.startSaver(m.saver);
+  else if (mode === "page") mv.startPage();
+  clock.acc = 0;
+  render();
+}
+function zoomText() {
+  const z = ZOOMS[view.zoom], d = miles() ? Math.round(z.mpp * 3.28084) + " ft" : z.mpp + " m";
+  return `1 pixel: ${d} · ${z.name}`;
+}
+
+// ---- drawing the screen: the 128 x 64 pixels, big, with a gap between them as on the OLED
+
+const small = document.createElement("canvas");
+small.width = 128; small.height = 64;
+const smallCtx = small.getContext("2d"), pixels = smallCtx.createImageData(128, 64);
+let grid = null;
+function show(f) {
+  const scr = $("screen"), g = scr.getContext("2d"), d = pixels.data;
+  for (let i = 0; i < 8192; i++) {
+    const on = f && f[i >> 3] & (0x80 >> (i & 7));
+    d[i * 4] = on ? 0xe6 : 0; d[i * 4 + 1] = on ? 0xf1 : 0; d[i * 4 + 2] = on ? 0xff : 0; d[i * 4 + 3] = 255;
+  }
+  smallCtx.putImageData(pixels, 0, 0);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(small, 0, 0, scr.width, scr.height);
+  if (!grid) {   // a dark line between pixels
+    grid = document.createElement("canvas");
+    grid.width = scr.width; grid.height = scr.height;
+    const q = grid.getContext("2d");
+    q.fillStyle = "rgba(0,0,0,.55)";
+    for (let x = 0; x < 128; x++) q.fillRect(x * 8 + 7, 0, 1, scr.height);
+    for (let y = 0; y < 64; y++) q.fillRect(0, y * 8 + 7, scr.width, 1);
+  }
+  g.drawImage(grid, 0, 0);
+  if (!areas.length && mode === "map") {
+    g.fillStyle = "#9aa1ab";
+    g.font = "32px system-ui, sans-serif";
+    g.textAlign = "center";
+    g.fillText("Add an area to see its map here", scr.width / 2, scr.height / 2 + 10);
+    g.textAlign = "start";
+  }
+}
+
+// The device draws a frame every 50 ms. Map: the waves on the water move
+const clock = { acc: 0, last: 0, on: false };
+function render() {
+  if (!mv) return draw();
+  if (mode === "map") frame = mv.renderMap(view.lat, view.lon, view.mpp, { names: view.mpp < 130, ms: performance.now() });
+  else frame = mv.step();
+  show(frame);
+}
+function tick(t) {
+  requestAnimationFrame(tick);
+  if (!mv || dragging) { clock.last = t; return; }
+  clock.acc += Math.min(500, t - (clock.last || t));
+  clock.last = t;
+  if (clock.acc < 50) return;
+  if (mode === "map") { clock.acc = 0; frame = mv.renderMap(view.lat, view.lon, view.mpp, { names: view.mpp < 130, ms: t }); }
+  else { for (; clock.acc >= 50; clock.acc -= 50) frame = mv.step(); }
+  show(frame);
+}
+
+function press(k) {
+  if (!mv || mode !== "page") return;
+  mv.key(KEYS[k]);
+  keysPressed.push(k);
+}
+$("prev").onclick = () => press("prev");
+$("next").onclick = () => press("next");
+$("enter").onclick = () => press("enter");
+$("restart").onclick = () => restart();
+
+const look = p => { Object.assign(view, { lat: p.lat, lon: p.lon }); restart(); drawOverview(); };
+function moveTo(lat, lon) { view.lat = Math.max(-80, Math.min(80, lat)); view.lon = ((lon + 540) % 360) - 180; restart(); drawOverview(); }
+function zoom(d) {
+  const z = Math.max(0, Math.min(ZOOMS.length - 1, view.zoom + d));
+  if (z === view.zoom) return;
+  view.zoom = z;
+  $("zoomname").textContent = zoomText();
+  $("in").disabled = z === 0;
+  $("out").disabled = z === ZOOMS.length - 1;
+  render();
+}
+$("in").onclick = () => zoom(-1);
+$("out").onclick = () => zoom(1);
+
+// Dragging moves the map, or where we are. Two fingers zoom
+const scr = $("screen"), touches = new Map();
+let dragging = false, pinch = 0, moved = false;
+scr.addEventListener("wheel", e => {
+  if (mode !== "map") return;
+  e.preventDefault();
+  if (Math.abs(e.deltaY) > 2) zoom(e.deltaY > 0 ? 1 : -1);
+}, { passive: false });
+scr.addEventListener("pointerdown", e => {
+  scr.setPointerCapture(e.pointerId);
+  touches.set(e.pointerId, [e.clientX, e.clientY]);
+  dragging = true;
+  moved = false;
+  if (touches.size === 2) { const [a, b] = [...touches.values()]; pinch = Math.hypot(a[0] - b[0], a[1] - b[1]); }
+});
+scr.addEventListener("pointermove", e => {
+  if (!touches.has(e.pointerId)) return;
+  const was = touches.get(e.pointerId);
+  touches.set(e.pointerId, [e.clientX, e.clientY]);
+  if (touches.size === 2) {
+    const [a, b] = [...touches.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (mode === "map" && pinch && (d > pinch * 1.4 || d < pinch / 1.4)) { zoom(d > pinch ? -1 : 1); pinch = d; }
+    return;
+  }
+  const dx = e.clientX - was[0], dy = e.clientY - was[1];
+  if (!dx && !dy) return;
+  moved = true;
+  const mpp = mv && mode !== "map" ? mv.mpp() || view.mpp : view.mpp, m = mpp * 128 / scr.clientWidth;
+  view.lon -= dx * m / (M_LAT * Math.cos(view.lat * Math.PI / 180));
+  view.lat = Math.max(-80, Math.min(80, view.lat + dy * m / M_LAT));
+  if (!mv) return draw();
+  // while dragging: the map under the page or the screensaver, at its scale; it starts over when let go
+  show(mv.renderMap(view.lat, view.lon, mpp, { panel: mode === "page", names: false, ms: performance.now() }));
+});
+function release(e) {
+  if (!touches.delete(e.pointerId)) return;
+  if (touches.size) return;
+  dragging = false;
+  pinch = 0;
+  if (moved) {
+    if (mode === "page") {   // as it was: the same keys again, then on from there
+      const again = keysPressed.slice();
+      restart();
+      for (const k of again) { for (let i = 0; i < 24; i++) mv.step(); press(k); }
+      for (let i = 0; i < 30; i++) frame = mv.step();
+      show(frame);
+    } else if (mode !== "map") restart();
+    drawOverview();
+  }
+}
+scr.addEventListener("pointerup", release);
+scr.addEventListener("pointercancel", release);
+scr.addEventListener("keydown", e => {
+  const pan = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key];
+  if (mode === "page" && mv) {
+    const k = { Enter: "enter", " ": "enter", ArrowRight: "next", ArrowDown: "next", ArrowLeft: "prev", ArrowUp: "prev" }[e.key];
+    if (k) { e.preventDefault(); press(k); }
+    return;
+  }
+  if (e.key === "+" || e.key === "=") { e.preventDefault(); zoom(-1); }
+  else if (e.key === "-" || e.key === "_") { e.preventDefault(); zoom(1); }
+  else if (pan && mode === "map") {
+    e.preventDefault();
+    const m = view.mpp * 16;
+    view.lon += pan[0] * m / (M_LAT * Math.cos(view.lat * Math.PI / 180));
+    view.lat = Math.max(-80, Math.min(80, view.lat + pan[1] * m / M_LAT));
+    render();
+    drawOverview();
+  }
+});
+
+// ---- the approximate preview, where mapview.wasm isn't there
 function draw() {
   const small = new OffscreenCanvas(128, 64), c = small.getContext("2d", { willReadFrequently: true });
   c.fillRect(0, 0, 128, 64);
@@ -681,27 +1061,43 @@ function draw() {
       c.stroke(path);
     }
   }
-  const d = c.getImageData(0, 0, 128, 64).data, g = $("screen").getContext("2d");
-  g.fillStyle = "#000"; g.fillRect(0, 0, 1024, 512);
-  g.fillStyle = "#eef5ff";
+  const d = c.getImageData(0, 0, 128, 64).data, f = new Uint8Array(1024);
   for (let y = 0; y < 64; y++) for (let x = 0; x < 128; x++) {
     const v = d[(y * 128 + x) * 4];
-    if (v > 170 ? (x + y) % 2 === 0 : v > 60) g.fillRect(x * 8, y * 8, 7, 7);
+    if (v > 170 ? (x + y) % 2 === 0 : v > 60) f[y * 16 + (x >> 3)] |= 0x80 >> (x & 7);
   }
+  show(f);
 }
-const zoom = f => { view.mpp = Math.max(10, Math.min(3000, view.mpp * f)); draw(); };
-$("in").onclick = () => zoom(.7);
-$("out").onclick = () => zoom(1 / .7);
-$("screen").addEventListener("wheel", e => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15); }, { passive: false });
-$("screen").addEventListener("pointermove", e => {
-  if (!e.buttons) return;
-  const m = view.mpp * 128 / $("screen").clientWidth;
-  view.lon -= e.movementX * m / (M_LAT * Math.cos(view.lat * Math.PI / 180));
-  view.lat = Math.max(-80, Math.min(80, view.lat + e.movementY * m / M_LAT));
-  draw();
-});
-$("screen").addEventListener("pointerdown", e => e.target.setPointerCapture(e.pointerId));
-draw();
+
+// ---- start
+
+async function start() {
+  try {
+    if (window.MapViewWasm) {
+      mv = await MapViewWasm.load();
+      $("engine").textContent = "Drawn by the device's own map code, compiled for your browser: what you see is what the board shows.";
+    }
+  } catch (e) { mv = null; }
+  if (!mv) $("settings").hidden = true;
+  tabs();
+  zoom(0);
+  $("in").disabled = view.zoom === 0;
+  for (const p of Array.isArray(saved.places) ? saved.places : []) {
+    if (typeof p.name === "string" && isFinite(p.lat) && isFinite(p.lon)) places.push({ name: p.name, lat: +p.lat, lon: +p.lon });
+  }
+  if (places.length) {
+    Object.assign(view, { lat: places[0].lat, lon: places[0].lon });
+    listAreas();
+    run(async () => {
+      say(`Getting the map of the areas you chose last time…`);
+      await update();
+      say("");
+    });
+  } else restart();
+  if (places.length) show(null);
+  requestAnimationFrame(tick);
+}
+start();
 </script>
 </body>
 </html>
