@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MeshCore Companion 2.0</title>
+<meta name="description" content="MeshCore firmware for a LoRa node with a small screen, used on its own: messages, an offline map and radio tools. RAK4631 WisBlock and Heltec T114.">
+<meta name="theme-color" content="#0e0f11">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top"><div>
+  <a class="brand" href="#top"><span class="dot"></span>Companion 2.0</a>
+  <nav>
+    <a href="#features">Features</a>
+    <a href="#download">Download</a>
+    <a href="#install">Install</a>
+    <a href="#map">Map</a>
+    <a href="#use">Controls</a>
+    <a href="@REPO_URL@/tree/@BRANCH@">GitHub</a>
+  </nav>
+</div></header>
+
+<main>
+
+<section class="hero" id="top">
+  <div class="hero-text">
+    <p class="kicker">MeshCore firmware &middot; RAK4631 &middot; Heltec T114</p>
+    <h1>A mesh messenger that works without a phone.</h1>
+    <p class="lead">Read and answer messages, see who is around, find your way and test the radio, all on a
+    128&times;64 screen. Tap the case, or press one button. The MeshCore apps still work when you want them.</p>
+    <div class="buttons">
+      <a class="button go" href="#download">Download firmware</a>
+      <a class="button" href="map/">Make a map</a>
+    </div>
+    <p class="small dim">A fork of <a href="https://github.com/meshcore-dev/MeshCore">MeshCore</a>, not an official release.</p>
+  </div>
+  <div class="device big">
+    <span class="antenna"></span><span class="btn"></span>
+    <img class="screen" src="img/tour.png" width="512" height="256" alt="The device screen: home, the action ring, the inbox, a channel with a position, a quick reply being sent and its status going from sent to repeated 3x">
+    <span class="label">MeshCore</span>
+  </div>
+</section>
+
+<section id="features">
+  <div class="feature">
+    <div class="text">
+      <h2>Messages, on the node</h2>
+      <p>An inbox of people and channels. Replies from a wheel of quick replies, or typed with taps. Each message
+      you send shows <b>sent</b>, <b>repeated 3x</b> or <b>delivered</b>.</p>
+    </div>
+    <div class="pair">
+      <figure class="shot"><img src="img/inbox.png" width="512" height="256" loading="lazy" alt="Inbox with Kit, #hike and Ana"><figcaption>Inbox</figcaption></figure>
+      <figure class="shot"><img src="img/chat.png" width="512" height="256" loading="lazy" alt="Conversation with Kit, our message delivered"><figcaption>Conversation</figcaption></figure>
+    </div>
+  </div>
+
+  <div class="feature flip">
+    <div class="text">
+      <h2>Type with taps</h2>
+      <p>A highlight moves over the keys by itself; three taps pick. Words to finish what you type come first,
+      including names from the conversation. 2.5 seconds to take it back.</p>
+    </div>
+    <figure class="shot"><img src="img/keyboard.png" width="512" height="256" loading="lazy" alt="The tap keyboard typing Here and sending it"></figure>
+  </div>
+
+  <div class="feature">
+    <div class="text">
+      <h2>Offline map</h2>
+      <p>You, the nodes, roads, water and landmarks. Live map draws every packet's path hop by hop.
+      Make a map for any place with the <a href="map/">map maker</a>.</p>
+      <p class="attr">Map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, &copy; <a href="https://openmaptiles.org">OpenMapTiles</a></p>
+    </div>
+    <div class="pair">
+      <figure class="shot"><img src="img/map_page.png" width="512" height="256" loading="lazy" alt="Map page over central London, zooming in to you and a repeater"><figcaption>Map page</figcaption></figure>
+      <figure class="shot"><img src="img/live_map.png" width="512" height="256" loading="lazy" alt="Live map: packets drawn hop by hop over central London"><figcaption>Live map</figcaption></figure>
+    </div>
+  </div>
+
+  <div class="feature flip">
+    <div class="text">
+      <h2>SOS</h2>
+      <p>Five seconds to cancel, then your position goes to your favourite contacts every two minutes until you
+      stop it.</p>
+    </div>
+    <figure class="shot"><img src="img/sos.png" width="512" height="256" loading="lazy" alt="SOS countdown, then SOS is on"></figure>
+  </div>
+
+  <h2 class="center" id="tools">Radio tools</h2>
+  <div class="gallery">
+    <figure class="shot"><img src="img/trace.png" width="512" height="256" loading="lazy" alt="Trace to a repeater over two hops, SNR of every link both ways"><figcaption><b>Trace</b> every hop, both ways</figcaption></figure>
+    <figure class="shot"><img src="img/scope.png" width="512" height="256" loading="lazy" alt="Scope: the channel level over 30 seconds"><figcaption><b>Scope</b> the channel level</figcaption></figure>
+    <figure class="shot"><img src="img/sniffer.png" width="512" height="256" loading="lazy" alt="Sniffer: packets with kind, hops, age and SNR"><figcaption><b>Sniffer</b> every packet heard</figcaption></figure>
+    <figure class="shot"><img src="img/nearby.png" width="512" height="256" loading="lazy" alt="Nearby: repeaters heard directly"><figcaption><b>Nearby</b> repeaters, best first</figcaption></figure>
+    <figure class="shot"><img src="img/fox.png" width="512" height="256" loading="lazy" alt="Fox hunt: signal meter, warmer"><figcaption><b>Fox hunt</b> warmer or colder</figcaption></figure>
+    <figure class="shot"><img src="img/range.png" width="512" height="256" loading="lazy" alt="Range test: 11 of 13 pings answered"><figcaption><b>Range test</b> pings as you walk</figcaption></figure>
+    <figure class="shot"><img src="img/spot.png" width="512" height="256" loading="lazy" alt="Spot: arrow and distance back to a marked spot"><figcaption><b>Spot</b> find your way back</figcaption></figure>
+    <figure class="shot"><img src="img/link_2.png" width="512" height="256" loading="lazy" alt="Link budget with ranges"><figcaption><b>Link</b> budget and range</figcaption></figure>
+    <figure class="shot"><img src="img/battery_1.png" width="512" height="256" loading="lazy" alt="Battery: charge, rate and time left"><figcaption><b>Battery</b> how long it lasts</figcaption></figure>
+  </div>
+
+  <h2 class="center" id="views">Views and screensavers</h2>
+  <div class="gallery">
+    <figure class="shot"><img src="img/live_radar.png" width="512" height="256" loading="lazy" alt="Live radar: packets around you"><figcaption><b>Live radar</b></figcaption></figure>
+    <figure class="shot"><img src="img/radar_clock.png" width="512" height="256" loading="lazy" alt="Radar sweep next to the time"><figcaption><b>Radar clock</b></figcaption></figure>
+    <figure class="shot"><img src="img/radar_names.png" width="512" height="256" loading="lazy" alt="Radar with the closest five nodes listed"><figcaption><b>Radar names</b></figcaption></figure>
+    <figure class="shot"><img src="img/node_tour.png" width="512" height="256" loading="lazy" alt="Node tour on the map"><figcaption><b>Node tour</b></figcaption></figure>
+    <figure class="shot"><img src="img/status.png" width="512" height="256" loading="lazy" alt="Status rows: battery, messages, mesh, radio, GPS"><figcaption><b>Status</b></figcaption></figure>
+    <figure class="shot"><img src="img/home.png" width="512" height="256" loading="lazy" alt="Home: clock, nodes, 4 new messages, Kit 1.2 mi"><figcaption><b>Home</b></figcaption></figure>
+  </div>
+  <p class="center small dim">Screens drawn by the firmware's own code with made-up names. Map of central London: &copy; OpenStreetMap contributors, &copy; OpenMapTiles.</p>
+</section>
+
+<section id="download">
+  <h2>Download</h2>
+  <div class="downloads">
+    <div class="card">
+      <h3>RAK4631 WisBlock</h3>
+      <p class="dim">RAK4631, 128&times;64 OLED, GPS (RAK12500/12501), RAK1904 accelerometer</p>
+      <a class="button go" href="@RAK_HREF@" download>Download .uf2</a>
+      <p class="meta">@RAK_SIZE@</p>
+    </div>
+    <div class="card">
+      <h3>Heltec T114 <span class="tag">untested</span></h3>
+      <p class="dim">Builds, but not tested on hardware yet. One button; GPS optional.</p>
+      <a class="button" href="@T114_HREF@" download>Download .uf2</a>
+      <p class="meta">@T114_SIZE@</p>
+    </div>
+  </div>
+  <p class="small dim">Commit <a href="@COMMIT_URL@"><code>@COMMIT@</code></a> &middot; @BUILD_DATE@ &middot; based on MeshCore @BASE_VERSION@ &middot; <a href="firmware/firmware.json">checksums</a></p>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <ol class="steps">
+    <li><b>Connect</b> the board by USB.</li>
+    <li><b>Press reset twice</b>, quickly. A drive appears.</li>
+    <li><b>Drag the .uf2</b> onto it. It restarts.</li>
+  </ol>
+  <p class="dim">Contacts, channels and settings stay: it speaks the same protocol as the standard MeshCore BLE
+  companion, and either can be flashed over the other. The T114 needs its own file and hasn't been tried on a
+  T114 yet.</p>
+</section>
+
+<section id="map">
+  <h2>Add a map</h2>
+  <ol class="steps">
+    <li>Open the <a href="map/"><b>map maker</b></a> and add your places.</li>
+    <li><b>Download</b> the map.</li>
+    <li>Flash it like the firmware: <b>reset twice, drag it on</b>.</li>
+  </ol>
+  <p class="dim">Works anywhere. A new map replaces the old one; firmware and messages stay. The map maker uses
+  OpenFreeMap tiles (&copy; OpenStreetMap contributors, &copy; OpenMapTiles); what you search for is sent to its
+  place search.</p>
+</section>
+
+<section id="use">
+  <h2>Controls</h2>
+  <div class="controls">
+    <div class="card"><p class="big-taps">&bull;&bull;</p><h3>Next</h3><p class="dim">double tap the case<br>or press the button</p></div>
+    <div class="card"><p class="big-taps">&bull;&bull;&bull;</p><h3>Choose</h3><p class="dim">triple tap<br>or hold the button</p></div>
+    <div class="card"><p class="big-taps">&#8617;</p><h3>Back</h3><p class="dim">wait, or double press<br>the button</p></div>
+  </div>
+  <p class="dim center">The bottom line of every screen says what two and three taps do there.
+  Full guide: <a href="@REPO_URL@/blob/@BRANCH@/docs/companion_v2.md">companion_v2.md</a>.</p>
+</section>
+
+</main>
+
+<footer>
+  <p><a href="@REPO_URL@/tree/@BRANCH@">Source on GitHub</a> &middot; fork of <a href="https://github.com/meshcore-dev/MeshCore">MeshCore</a> &middot; MIT license</p>
+  <p>Map images: &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, &copy; <a href="https://openmaptiles.org">OpenMapTiles</a>, tiles by <a href="https://openfreemap.org">OpenFreeMap</a>.</p>
+</footer>
+</body>
+</html>
