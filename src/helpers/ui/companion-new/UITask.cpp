@@ -1471,7 +1471,10 @@ private:
     if (m == FOX) {   // the first: any signal at all
       memset(&_targets[0], 0, sizeof(_targets[0]));
       _targets[0].any = true;
-      strcpy(_targets[0].name, "Any signal");
+      // not strcpy: drawFox (built -Os) has the same text, and GCC keeps one copy, placed unaligned as
+      // -Os does, while strcpy here (-O2) copies it 8 bytes at a time with ldm, which needs it aligned:
+      // a fault, and the board reset, as Fox hunt opened
+      StrHelper::strncpy(_targets[0].name, "Any signal", sizeof(_targets[0].name));
       k = 1;
     }
     _num_targets = k + _task->repeaters(&_targets[k], MAX_TARGETS);
