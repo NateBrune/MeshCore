@@ -124,6 +124,19 @@ ui2::Status sampleStatus(const char* clock, const char* date) {
   s.near = "Maya"; s.near_km = 1.24f; s.near_deg = 40; s.miles = opt.miles;
   s.noise = -118; s.heard = true; s.snr = 6.5f;
   s.gps = 1; s.sats = 7; s.lat = opt.lat; s.lon = opt.lon;
+  static ui2::AirLog air;   // up 3 days, a quiet hour with a busy spell, an advert of ours every 20 minutes
+  if (!air.started) {
+    uint32_t ms = 0, rx = 0, tx = 0;
+    air.tick(ms, rx, tx);
+    for (int t = 1; t <= 3 * 86400 + 4 * 3600 + 42; t++) {
+      const int m = (t / 60) % 60;
+      if (t > 3 * 86400 && t % 7 == 0) rx += 180 + (m > 25 && m < 40 ? 90 * (t % 3) + 200 : 0) + (m * 37 % 11 == 0 ? 400 : 0);
+      if (t % 1200 == 600) tx += 1600;
+      if (t % 300 == 0) tx += 150;
+      air.tick(ms += 1000, rx, tx);
+    }
+  }
+  s.air = &air;
   return s;
 }
 
@@ -170,6 +183,14 @@ void renderStatus() {
   ui2::drawStatus(c, empty); out.add(c);
   s.charge = ui2::Battery::CHARGING; s.hours = 1.5f; s.unread = 0; s.gps = 0; s.sats = 3; s.snr = -12.25f;
   ui2::drawStatus(c, s); out.add(c);
+  s.page = 1;   // the air: the sample hour, then nothing yet, then just booted
+  ui2::drawStatus(c, s); out.add(c);
+  empty.page = 1;
+  ui2::drawStatus(c, empty); out.add(c);
+  ui2::AirLog boot;
+  boot.tick(4000, 0, 0); boot.tick(64000 + 4000 + 25000, 9000, 1200);
+  empty.air = &boot;
+  ui2::drawStatus(c, empty); out.add(c);
 }
 
 void renderHome() {
