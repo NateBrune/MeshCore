@@ -51,3 +51,20 @@ OUT=/tmp/p tools/ui-preview/render.sh --only saver_7_live_radar --seconds 20
 
 The renderer drives `MapView` the way `UITask` does (`setSaver`, `setLiveTool`, `liveReset`, `renderIdle`, and
 `drawStatus` for the status saver), so if that API changes, `preview.cpp` needs to follow.
+
+## Screens for the web site
+
+`shots.cpp` renders the screens shown on the fork's site (`web/`): single screens and short animations driven the
+way `UITask` drives them (glides, `Motion` transitions, the tap dots), with made-up names around central London.
+`anim.py` turns them into PNGs and animated PNGs that look like the OLED up close (4x, with the pixel grid), merging
+frames that don't change and storing only what changed, so they stay small. `mapmaker.mjs` makes a map pack from the
+command line with the map maker's own code (node 18+, network).
+
+```sh
+node tools/ui-preview/mapmaker.mjs /tmp/london.map London 51.5072 -0.1276
+tools/ui-preview/shots.sh /tmp/shots /tmp/london.map             # every shot, to PNGs
+tools/ui-preview/shots.sh /tmp/shots /tmp/london.map --only tour,home
+python3 tools/ui-preview/anim.py --bin some.bin out.png --every 50   # any .bin of frames, e.g. from preview
+```
+
+`web/make-images.sh` does all of this for the images the page uses.

@@ -1,0 +1,65 @@
+# The fork's Companion 2.0 site (web/README.md), on GitHub Pages. Not meant for upstream.
+name: Companion 2.0 site
+
+on:
+  push:
+    branches:
+      - feature/companion-v2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: companion-v2-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v6
+
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+
+      - name: Build Firmware
+        run: |
+          pio run -e RAK_4631_companion_v2 -t create_uf2
+          pio run -e Heltec_t114_companion_v2 -t create_uf2
+
+      - name: Install the WebAssembly linker for the map preview
+        if: hashFiles('tools/web-preview/build.sh') != ''
+        run: |
+          if ! command -v wasm-ld >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+
+      - name: Assemble the Site
+        run: |
+          web/build.sh _site \
+            --rak .pio/build/RAK_4631_companion_v2/firmware.uf2 \
+            --t114 .pio/build/Heltec_t114_companion_v2/firmware.uf2
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload the Site
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
