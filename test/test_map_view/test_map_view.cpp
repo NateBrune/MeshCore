@@ -1139,6 +1139,184 @@ TEST(MapView, RadarBeamStopsOnEachNode) {
   m.leaveIdle();
 }
 
+// The radar turns with the heading. The beam stays on the node it stopped on while it turns, and then goes on to
+// the next one round: not back to the same one, and none is left out
+TEST(MapView, RadarBeamStaysOnItsNodeWhileTurning) {
+  for (int turn : { -1, 1 }) {
+    static MapView m;
+    m = MapView();
+    float lat = 40, lon = -75, course = 0;
+    uint32_t ms = 1000;
+    m.setPosition(true, lat, lon, ms);
+    static const char* const names[] = { "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot" };
+    for (int i = 0; i < 6; i++) add(m, i + 1, 100, names[i], 40 + 0.4f * cosf(i), -75 + 0.5f * sinf(i));   // 40 km away
+    m.setSaver(MapView::SAVER_RADAR);
+    std::vector<uint8_t> held;   // the nodes it stopped on, in turn
+    uint8_t was = 0;
+    float worst = 0;   // how far the beam was from the node it stood on, in pixels
+    for (int f = 0; f < 1800; f++) {   // three minutes, walking round in small circles
+      ms += 100;
+      if (f % 10 == 0) {   // 30 m a second, turning 25 degrees each time
+        course += turn * 25 * 0.0174533f;
+        lat += 30 * cosf(course) / 111320;
+        lon += 30 * sinf(course) / 85300;
+        m.setPosition(true, lat, lon, ms);
+      }
+      m.renderIdle(ms, 1000, "", "", false);
+      const MapView::Node* n = m.beamHeld(ms);
+      const uint8_t key = n ? n->key[0] : 0;
+      if (key && key != was) held.push_back(key);
+      was = key;
+      if (!n || f < 20) continue;
+      // the beam goes from the middle (32, 32) through the node: the pixels on the way there are lit
+      float x, y;
+      m.screenOf(n->lat, n->lon, x, y);
+      const float len = hypotf(x - 32, y - 32);
+      for (float t = 8; t < len - 5; t += 1) {   // from outside our own mark
+        const int px = (int)lroundf(32 + (x - 32) * t / len), py = (int)lroundf(32 + (y - 32) * t / len);
+        bool near = false;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) near |= m.canvas().get(px + dx, py + dy);
+        if (!near) worst = fmaxf(worst, t);
+      }
+    }
+    EXPECT_EQ(0, worst) << "the beam isn't on its node, turning " << turn;
+    ASSERT_GE(held.size(), 12u) << turn;
+    for (size_t i = 1; i < held.size(); i++) EXPECT_NE(held[i], held[i - 1]) << "stopped on the same node again, turning " << turn;
+    for (size_t i = 6; i < held.size(); i++) EXPECT_EQ(held[i], held[i - 6]) << "left out a node, turning " << turn;
+    m.leaveIdle();
+  }
+}
+
+// Radar names: the lit row's long name slides by while the beam stands on it, at about 20 pixels a second with a
+// pause at each end, and only in its row. Short names don't stop the beam
+TEST(MapView, RadarNamesSlideByWhenLit) {
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  add(m, 1, 0, "Camden Waterfront Repeater", 40.01f, -75);   // the closest: row 1
+  add(m, 2, 0, "Bo", 40, -74.98f);
+  add(m, 3, 0, "Cy", 39.97f, -75);
+  m.setSaver(MapView::SAVER_NAMES);
+  uint32_t ms = 1000;
+  int lit_frames = 0, longest = 0, run = 0, moves = 0, held_short = 0, outside = 0;
+  int at_start = 0, at_end = 0;   // frames that show the start or the end of the name
+  uint8_t last[64 * 12];
+  bool have_last = false;
+  for (int f = 0; f < 1200; f++) {   // two minutes
+    m.renderIdle(ms += 50, 1000, "", "", false);
+    const MapView::Node* h = m.beamHeld(ms);
+    if (h && h->key[0] != 1) held_short++;
+    const bool lit = m.canvas().get(66, 3);   // row 1 is lit: white from x = 65, y = 1 to 12
+    for (int x = 72; x < 128 && lit; x++) outside += !m.canvas().get(x, 13) || !m.canvas().get(x, 0) ? 0 : 1;
+    if (!lit) { run = 0; have_last = false; continue; }
+    lit_frames++;
+    longest = std::max(longest, ++run);
+    uint8_t now[64 * 12];
+    for (int y = 1; y < 13; y++) for (int x = 72; x < 128; x++) now[(y - 1) * 64 + x - 64] = m.canvas().get(x, y);
+    if (have_last && memcmp(now, last, sizeof(now)) != 0) moves++;
+    memcpy(last, now, sizeof(now));
+    have_last = true;
+    // "C" at the start is dark at its left; when the end shows, the start has gone
+    at_start += !m.canvas().get(73, 7);
+    at_end += m.canvas().get(73, 7) && m.canvas().get(74, 7) && m.canvas().get(73, 5) && m.canvas().get(74, 5);
+  }
+  EXPECT_EQ(0, held_short) << "stopped on a short name";
+  EXPECT_EQ(0, outside) << "drew outside the lit row";
+  EXPECT_GE(longest * 50, 5000) << "lit long enough to read";   // 2 x 1 s of pauses and about 80 pixels to go
+  EXPECT_GE(moves, 50) << "the name didn't slide";
+  EXPECT_LE(moves, lit_frames * 2 / 3) << "no pauses";
+  EXPECT_GT(at_start, 0);
+  m.leaveIdle();
+}
+
+// Live: a packet heard directly from a node close by is a short trip from it to us, zoomed in so that it's more than a
+// dot, on the radar and on a map. One without its sender's position still shows
+TEST(MapView, LiveShowsOneHopTrips) {
+  TestMap map;
+  for (int with_map = 0; with_map < 2; with_map++) {
+    for (int hops = 0; hops < 2; hops++) {
+      static MapView m;
+      m = MapView();
+      if (with_map) ASSERT_TRUE(m.openMap(map.data, sizeof(map.data)));
+      m.setPosition(true, 40, -75, 0);
+      const uint8_t next[4] = { 1, 0, 0, 0 };
+      m.addNode(next, "Next door", 40.0012f, -74.9985f, 1000, true);   // 190 m
+      add(m, 2, 0, "Hilltop", 40.05f, -75.03f);
+      add(m, 3, 0, "Far", 40.4f, -75.5f);
+      m.setSaver(with_map ? MapView::SAVER_LIVE : MapView::SAVER_LIVE_RADAR);
+      uint32_t ms = 1000;
+      m.liveReset(ms);
+      m.renderIdle(ms += 50, 1000, "", "", false);
+      if (hops) m.onPacket("Channel message", NULL, next, 1, 1, ms, -80, 8);   // passed on by next door
+      else m.onPacket("Advert", next, NULL, 0, 1, ms, -80, 8);                  // from next door itself
+      float shortest = 999;
+      int shown = 0;
+      for (int f = 0; f < 44; f++) {   // it plays for 4.5 s
+        m.renderIdle(ms += 100, 1000, "", "", false);
+        const MapView::Route* r = m.liveShowing();
+        if (!r) continue;
+        shown++;
+        EXPECT_EQ(2, r->len);
+        if (f < 24) continue;   // the camera flies there
+        float x0, y0, x1, y1;
+        m.screenOf(40.0012f, -74.9985f, x0, y0);
+        m.screenOf(40, -75, x1, y1);
+        EXPECT_TRUE(x0 >= 0 && x0 < 128 && y0 >= 0 && y0 < 52) << x0 << " " << y0;
+        shortest = fminf(shortest, hypotf(x1 - x0, y1 - y0));
+      }
+      EXPECT_GT(shown, 40) << with_map << hops;
+      EXPECT_GE(shortest, 15) << "from next door to us, in pixels: map " << with_map << ", hops " << hops;
+      m.leaveIdle();
+    }
+  }
+  // no position for the sender: only our end of it, but it's shown
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  m.liveReset(1000);
+  const uint8_t stranger[4] = { 9, 9, 9, 9 };
+  m.onPacket("Advert", stranger, NULL, 0, 1, 1050, -80, 8);
+  m.renderIdle(1100, 1000, "", "", false);
+  EXPECT_TRUE(m.liveShowing() != NULL);
+  m.leaveIdle();
+}
+
+// Live on a busy mesh: a packet every 2 s for 5 minutes, which is faster than they play. It keeps up with the newest
+// ones and drops old ones: none is shown more than a minute after it came, and it doesn't fall further behind
+TEST(MapView, LiveKeepsUpWithABusyMesh) {
+  static MapView m;
+  m = MapView();
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < 10; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.007f * (i % 3));
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  uint32_t ms = 1000;
+  m.liveReset(ms);
+  uint32_t worst = 0, worst_late = 0, last_start = 0;
+  int trips = 0, dark = 0;
+  for (int f = 0; f < 6000; f++) {   // 5 minutes
+    ms += 50;
+    if (f % 40 == 0) {   // up to 10 hops
+      uint8_t path[10];
+      const int hops = 1 + (f / 40) % 10;
+      for (int h = 0; h < hops; h++) path[h] = (uint8_t)(1 + (h * 3 + f / 40) % 10);
+      m.onPacket("Busy", NULL, path, hops, 1, ms, -90, 5);
+    }
+    m.renderIdle(ms, 1000, "", "", false);
+    const MapView::Route* r = m.liveShowing();
+    if (!r) { if (f > 40) dark++; continue; }
+    const uint32_t lag = ms - r->start;
+    worst = std::max(worst, lag);
+    if (f >= 4800) worst_late = std::max(worst_late, lag);   // the last minute
+    if (r->start != last_start) { trips++; last_start = r->start; }
+  }
+  EXPECT_LE(worst, 60000u) << "shown more than a minute late";
+  EXPECT_LE(worst_late, 30000u) << "fell behind";
+  EXPECT_GE(trips, 40) << "packets shown";
+  EXPECT_LT(dark, 100) << "frames without a packet while they wait";
+  m.leaveIdle();
+}
+
 // The clocks, with 24 and 12 hours: all of it shows, and nothing runs off the screen
 TEST(MapView, ClocksWithTwelveHours) {
   MapView m;
@@ -1546,11 +1724,11 @@ TEST(Hardening, FuzzPackets) {
   EXPECT_EQ(clips, clipped) << "text off the screen";
 }
 
-// ---- found by the tests above, kept here, disabled until they're fixed. See test/HARDENING_FINDINGS.md
+// ---- found by the tests above. See test/HARDENING_FINDINGS.md
 
-// Live starts after a long time without packets: the old ones aren't news. liveReset() compares times as signed
-// differences, so packets more than 24.8 days older than the reset look like they came after it
-TEST(Hardening, DISABLED_LiveResetAfter25DaysIgnoresOldPackets) {   // bug: old packets come back as news
+// Live starts after a long time without packets: the old ones aren't news, also when they're more than 24.8 days
+// old, where a signed difference of times wraps
+TEST(Hardening, LiveResetAfter25DaysIgnoresOldPackets) {
   static MapView m;
   m = MapView();
   m.setPosition(true, 40, -75, 0);
@@ -1566,15 +1744,15 @@ TEST(Hardening, DISABLED_LiveResetAfter25DaysIgnoresOldPackets) {   // bug: old 
 
 // Nodes on the other side of the world (a contact whose last position is from a trip, or a node far away
 // heard through the mesh): the radar's details and the show's "farthest node" can't fit five digits of km
-TEST(Hardening, DISABLED_FarNodesFitOnEveryView) {   // bug: "10000 km" and more runs off the right edge
+TEST(Hardening, FarNodesFitOnEveryView) {
   const int clips = clipped;
   for (int kind : { 4, 6 }) nodesOnEveryView(kind);
   EXPECT_EQ(clips, clipped) << "text off the screen";
 }
 
-// Distances come from a flat map at the middle latitude, which is fine nearby but makes the far side of the world
-// up to 10 % farther than it can be (half the earth's circumference is 20015 km)
-TEST(Hardening, DISABLED_DistancesStayBelowHalfTheEarth) {   // bug: up to 21927 km
+// A flat map at the middle latitude is fine nearby but makes the far side of the world up to 10 % farther than it
+// can be (half the earth's circumference is 20015 km)
+TEST(Hardening, DistancesStayBelowHalfTheEarth) {
   static MapView m;
   m = MapView();
   m.setPosition(true, 40, -75, 0);
@@ -1584,8 +1762,29 @@ TEST(Hardening, DISABLED_DistancesStayBelowHalfTheEarth) {   // bug: up to 21927
   for (int i = 0; i < m.numNodes(); i++) EXPECT_LE(m.node(i).dist, 20040000.0f) << m.node(i).name;
 }
 
+// Far away on the sphere, and across the date line both ways: the short way round, in the right direction
+TEST(Hardening, DistancesAndDirectionsFarAway) {
+  struct Case { float lat0, lon0, lat1, lon1, km, deg; } cases[] = {
+    { 40, -75, -40, 105, 20015, -1 },            // the antipode: any direction
+    { 0, 0, 0, 90, 10019, 90 },                  // a quarter of the equator, east
+    { 0, 179.5f, 0, -179.5f, 111.3f, 90 },       // across the date line, east
+    { 0, -179.5f, 0, 179.5f, 111.3f, 270 },      // and west
+    { 51.5f, -0.13f, 40.71f, -74.0f, 5570, 288 },   // London to New York: north of west at the start
+    { 89, 0, 89, 180, 222.6f, 0 },               // over the pole
+    { 40, -75, 40.3f, -75, 33.4f, 0 },           // nearby, flat
+  };
+  for (auto& c : cases) {
+    static MapView m;
+    m = MapView();
+    m.setPosition(true, c.lat0, c.lon0, 0);
+    add(m, 1, 0, "n", c.lat1, c.lon1);
+    EXPECT_NEAR(c.km, m.node(0).dist / 1000, c.km * 0.005f + 0.5f) << c.lat1 << " " << c.lon1;
+    if (c.deg >= 0) EXPECT_LT(degreesOff(m.node(0).dir, c.deg), 1.5f) << c.lat1 << " " << c.lon1;
+  }
+}
+
 // The show: the farthest node's scene is up when the contacts change and none with a position are left
-TEST(Hardening, DISABLED_ShowSurvivesNodesGoingAwayDuringTheFarthestNode) {   // bug: reads nodes[-1]
+TEST(Hardening, ShowSurvivesNodesGoingAwayDuringTheFarthestNode) {
   static MapView m;
   m = MapView();
   m.setPosition(true, 40, -75, 0);
