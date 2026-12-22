@@ -2677,6 +2677,10 @@ void MyMesh::loop() {
     // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
     // display + long-press), so serve config commands on the otherwise unused USB serial
     checkCLIRescueCmd();
+#elif UI_V2 && !defined(ENABLE_USB_INTERFACE) && !defined(SERIAL_RX)
+    // 2.0 builds may have only taps, no button to hold at startup for the rescue CLI, and the app
+    // talks over BLE, so the USB serial is free: serve the same commands there
+    checkCLIRescueCmd();
 #endif
   }
 
