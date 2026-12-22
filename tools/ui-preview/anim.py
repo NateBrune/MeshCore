@@ -39,7 +39,11 @@ def frames_of(path):
     data = open(path, "rb").read()
     if len(data) % FRAME:
         sys.exit(f"{path}: {len(data)} bytes, not a multiple of {FRAME}")
-    return [data[i:i + FRAME] for i in range(0, len(data), FRAME)]
+    frames = [data[i:i + FRAME] for i in range(0, len(data), FRAME)]
+    # start on something: a viewer that doesn't animate shows the first frame (Live waits dark for packets)
+    while len(frames) > 1 and not any(frames[0]):
+        frames.pop(0)
+    return frames
 
 
 def scaled(frame):
