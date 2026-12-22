@@ -1962,7 +1962,7 @@ public:
 // The few things worth changing on the device, in groups as the Tools are. Two taps: the next one,
 // three taps: open a group, or the next value of a setting
 class SettingsScreen : public UIScreen {
-  enum Item { S_IDLE, S_SAVER, S_OFF, S_UNITS, S_CLOCK, S_ZONE, S_LED, G_DISPLAY, G_TIME, G_IDLE, S_COUNT };
+  enum Item { S_IDLE, S_SAVER, S_LIVE, S_OFF, S_UNITS, S_CLOCK, S_ZONE, S_LED, G_DISPLAY, G_TIME, G_IDLE, S_COUNT };
   enum { MENU_ROOM = S_COUNT };   // the most entries a menu list (a group) may have: the size it is copied into
   UITask* _task;
   MapCanvas _c;
@@ -1981,7 +1981,7 @@ class SettingsScreen : public UIScreen {
     static constexpr uint8_t g_display[] = { S_OFF, S_UNITS };   // no LED to flash
 #endif
     static constexpr uint8_t g_time[] = { S_CLOCK, S_ZONE };
-    static constexpr uint8_t g_idle[] = { S_IDLE, S_SAVER };
+    static constexpr uint8_t g_idle[] = { S_IDLE, S_SAVER, S_LIVE };
     // each list fits the buffer render() copies it into, and names entries of render()'s list
     static_assert(sizeof(top) <= MENU_ROOM && sizeof(g_display) <= MENU_ROOM && sizeof(g_time) <= MENU_ROOM
                   && sizeof(g_idle) <= MENU_ROOM, "a Settings group is longer than MENU_ROOM");
@@ -2028,6 +2028,7 @@ class SettingsScreen : public UIScreen {
       }
       case S_UNITS: p->ui_miles = !p->ui_miles; break;
       case S_LED: p->ui_unread_led = !p->ui_unread_led; break;
+      case S_LIVE: p->ui_live = (p->ui_live + 1) % 3; break;   // MapView's filter: all, PKT_MESSAGE, PKT_ADVERT
     }
     _task->applySettings();
   }
@@ -2052,7 +2053,8 @@ public:
     const uint32_t ms = millis();
     NodePrefs* p = _task->getNodePrefs();
     ui2::MenuItem all[] = {
-      { "When idle", ui2::I_LIGHT, "" }, { "Saver", ui2::I_SHOW, "" }, { "Screen off", ui2::I_SCOPE, "" }, { "Distances", ui2::I_RANGE, "" },
+      { "When idle", ui2::I_LIGHT, "" }, { "Saver", ui2::I_SHOW, "" }, { "Live shows", ui2::I_TRACE, "" }, { "Screen off", ui2::I_SCOPE, "" },
+      { "Distances", ui2::I_RANGE, "" },
       { "Clock", ui2::I_SHOW, "" }, { "Time zone", ui2::I_SPOT, "" }, { "Unread LED", ui2::I_ADVERT, "" },
       { "Display", ui2::I_LIGHT, "" }, { "Time", ui2::I_SPOT, "" }, { "Idle", ui2::I_SHOW, "" },
     };
@@ -2079,6 +2081,7 @@ public:
           break;
         case S_UNITS: snprintf(d, 16, "%s", p->ui_miles ? "miles" : "km"); break;
         case S_LED: snprintf(d, 16, "%s", p->ui_unread_led ? "on" : "off"); break;
+        case S_LIVE: snprintf(d, 16, "%s", p->ui_live == 1 ? "messages" : p->ui_live == 2 ? "adverts" : "all"); break;
       }
     }
     ui2::MenuItem it[MENU_ROOM];   // room for any group: checked in groupItems()
@@ -2564,8 +2567,16 @@ void UITask::onPacketRecv(const mesh::Packet* pkt) {
 #endif
   updateMap();   // the screen may have been off for long
   // only flood packets have the way they came, others the way they still have to go
+#if UI_V2
+  const uint8_t type = pkt->getPayloadType();   // for what Live shows
+  const uint8_t kind = type == PAYLOAD_TYPE_ADVERT ? MapView::PKT_ADVERT
+                     : type == PAYLOAD_TYPE_TXT_MSG || type == PAYLOAD_TYPE_GRP_TXT ? MapView::PKT_MESSAGE : MapView::PKT_OTHER;
+  map_view->setLiveFilter(_node_prefs->ui_live);
+#else
+  const uint8_t kind = MapView::PKT_OTHER;
+#endif
   map_view->onPacket(label, source, pkt->path, pkt->isRouteFlood() ? pkt->getPathHashCount() : 0, pkt->getPathHashSize(), millis(),
-                     radio_driver.getLastRSSI(), pkt->getSNR());
+                     radio_driver.getLastRSSI(), pkt->getSNR(), kind);
 
   if (_node_prefs->ui_idle != 1 || _display == NULL || curr == splash || isLowForIdle()) return;
   if (_peek_until != 0 ? millis() - _peek_start < PEEK_MAX_MILLIS - PEEK_PACKET_MILLIS

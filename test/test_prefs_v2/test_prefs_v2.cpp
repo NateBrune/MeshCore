@@ -13,6 +13,7 @@
 
 // The prefs header doesn't include MapView.h, so it keeps its own count of screensavers
 static_assert(UI_SAVER_COUNT == MapView::SAVER_COUNT, "UI_SAVER_COUNT must match MapView::SAVER_COUNT");
+static_assert(MapView::PKT_KINDS == 3, "ui_live is clamped to 0..2: all, and the kinds of MapView::PacketKind after PKT_OTHER");
 
 // NodePrefs needs these, but CommonRadioPrefs.cpp wants a board (target.h): the native env doesn't
 // build it, and the radio's key/value access is not what these tests are about
@@ -270,6 +271,38 @@ TEST(PrefsV2, UnreadLedMissingKeepsDefault) {
   ASSERT_TRUE(load(p, "{ui:{idle:2,saver:1,miles:1}}"));
   EXPECT_EQ(1, p.ui_unread_led);
   EXPECT_EQ(2, p.ui_idle);
+}
+
+// What Live shows: all packets unless chosen, kept, and a value this firmware doesn't know is "all"
+TEST(PrefsV2, LiveFilterDefaultsToAllAndRoundTrips) {
+  NodePrefs p;
+  EXPECT_EQ(0, p.ui_live);
+  for (uint8_t f : { (uint8_t)MapView::PKT_MESSAGE, (uint8_t)MapView::PKT_ADVERT, (uint8_t)0 }) {
+    NodePrefs saved;
+    saved.ui_live = f;
+    std::string text = save(saved);
+    EXPECT_NE(std::string::npos, text.find("live:" + std::to_string(f))) << text;
+    NodePrefs loaded;
+    loaded.ui_live = 1;
+    ASSERT_TRUE(load(loaded, text));
+    EXPECT_EQ(f, loaded.ui_live);
+    EXPECT_EQ(text, save(loaded));
+  }
+}
+
+TEST(PrefsV2, LiveFilterBadValuesAreAll) {
+  for (const char* bad : { "3", "255", "-1", "259" }) {
+    NodePrefs p;
+    p.ui_live = 1;
+    std::string file = std::string("{ui:{live:") + bad + ",miles:1}}";
+    ASSERT_TRUE(load(p, file)) << file;
+    EXPECT_EQ(0, p.ui_live) << bad;
+    EXPECT_EQ(1, p.ui_miles) << bad;
+  }
+  NodePrefs old;   // a file from before it
+  ASSERT_TRUE(load(old, "{ui:{idle:2,saver:3}}"));
+  EXPECT_EQ(0, old.ui_live);
+  EXPECT_EQ(3, old.ui_saver);
 }
 
 int main(int argc, char** argv) {

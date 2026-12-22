@@ -4,6 +4,7 @@
 
 #define MAPCANVAS_CLIP_CHECK 1   // text that runs off the screen fails the tests
 #define MAP_OVERLAY 1   // tested here, though only the 2.0 build has it
+#define MAPVIEW_CHECK_TRAIL 1   // the radar trail and rings are also drawn the slow way, to compare
 #include "../../src/helpers/ui/companion-new/MapView.h"
 
 static uint32_t crc32(const uint8_t* p, size_t len) {
@@ -1796,6 +1797,237 @@ TEST(Hardening, ShowSurvivesNodesGoingAwayDuringTheFarthestNode) {
     m.renderIdle(ms += 50, 1700000000u, "12:00", "Mon 1 Jan", false);
   }
   m.leaveIdle();
+}
+
+// ---------------------------------------------------------------- Live filter, signal bars, speed
+
+static const uint8_t PATH3[3] = { 1, 2, 3 };
+
+static void liveNodes(MapView& m) {
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < 5; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.01f);
+}
+
+// Live shows only messages or only adverts if asked to. The others don't light up a dark Live, aren't replayed,
+// and don't cross the map while it listens
+TEST(LiveFilter, OnlyItsKindLightsUpAndPlays) {
+  static MapView m;
+  m = MapView();
+  liveNodes(m);
+  EXPECT_EQ(0, m.liveFilter());
+  m.setLiveFilter(9);   // not one: all
+  EXPECT_EQ(0, m.liveFilter());
+  m.setLiveFilter(MapView::PKT_MESSAGE);
+  EXPECT_EQ(MapView::PKT_MESSAGE, m.liveFilter());
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  uint32_t ms = 1000;
+  m.liveReset(ms);
+  for (int k = 0; k < 3; k++) {
+    m.onPacket("Advert", NULL, PATH3, 3, 1, ms, -90, 5, MapView::PKT_ADVERT);
+    m.onPacket("Receipt", NULL, PATH3, 3, 1, ms, -90, 5, MapView::PKT_OTHER);
+    EXPECT_FALSE(m.livePending()) << "a filtered packet would wake the dark screensaver";
+    for (int f = 0; f < 20; f++) {
+      m.renderIdle(ms += 50, 1000, "", "", false);
+      EXPECT_TRUE(m.liveShowing() == NULL);
+    }
+  }
+  EXPECT_EQ(6u, m.packetCount());   // still counted
+  m.onPacket("Channel message", NULL, PATH3, 3, 1, ms, -90, 5, MapView::PKT_MESSAGE);
+  EXPECT_TRUE(m.livePending());
+  m.renderIdle(ms += 50, 1000, "", "", false);
+  ASSERT_TRUE(m.liveShowing() != NULL);
+  EXPECT_EQ(MapView::PKT_MESSAGE, m.liveShowing()->kind);
+  m.leaveIdle();
+
+  // adverts only: the same the other way round
+  m.setLiveFilter(MapView::PKT_ADVERT);
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  m.liveReset(ms);
+  m.onPacket("Private message", NULL, PATH3, 3, 1, ms, -90, 5, MapView::PKT_MESSAGE);
+  EXPECT_FALSE(m.livePending());
+  m.onPacket("Advert", NULL, PATH3, 3, 1, ms, -90, 5, MapView::PKT_ADVERT);
+  EXPECT_TRUE(m.livePending());
+  m.leaveIdle();
+}
+
+// Changing the filter lets go of what was kept for the replay of other kinds; the replay keeps to it
+TEST(LiveFilter, ReplayKeepsToTheFilter) {
+  static MapView m;
+  m = MapView();
+  liveNodes(m);
+  for (int k = 0; k < 10; k++) {   // in the last half hour, all kinds
+    const uint8_t kind = k % 3 == 0 ? MapView::PKT_MESSAGE : k % 3 == 1 ? MapView::PKT_ADVERT : MapView::PKT_OTHER;
+    m.onPacket("P", NULL, PATH3, 3, 1, 1000 + k * 60000, -90, 5, kind);
+  }
+  m.setLiveFilter(MapView::PKT_MESSAGE);
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  m.setLiveTool(true);
+  uint32_t ms = 1000 + 15 * 60000;
+  m.liveReset(ms);
+  int replays = 0;
+  uint32_t last = 0;
+  for (int f = 0; f < 1200; f++) {
+    m.renderIdle(ms += 50, 1000, "", "", false);
+    const MapView::Route* r = m.liveShowing();
+    if (!r) continue;
+    EXPECT_EQ(MapView::PKT_MESSAGE, r->kind);
+    if (r->start != last) { replays++; last = r->start; }
+  }
+  EXPECT_GE(replays, 3);   // all four messages come round, one after the other
+  m.setLiveTool(false);
+  m.leaveIdle();
+}
+
+static int litIn(const MapCanvas& c, int x0, int y0, int x1, int y1) {
+  int n = 0;
+  for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) n += c.get(x, y);
+  return n;
+}
+
+// While it listens, the caption says which kind it waits for, and the number counts those
+TEST(LiveFilter, CaptionTellsTheFilter) {
+  const int clips = clipped;
+  MapCanvas frames[3];
+  for (int f = 0; f < 3; f++) {
+    static MapView m;
+    m = MapView();
+    liveNodes(m);
+    m.setLiveFilter((uint8_t)f);
+    m.setSaver(MapView::SAVER_LIVE_RADAR);
+    m.setLiveTool(true);   // lit, with nothing to replay
+    uint32_t ms = 1000;
+    m.liveReset(ms);
+    for (int k = 0; k < 40; k++) m.renderIdle(ms += 50, 1000, "", "", true);
+    frames[f] = m.canvas();
+    EXPECT_GT(litIn(m.canvas(), 0, 53, 127, 63), 40) << f;
+    if (f) EXPECT_GT(litIn(m.canvas(), 80, 53, 127, 63), 20) << "the filter at the right, " << f;
+    m.setLiveTool(false);
+    m.leaveIdle();
+  }
+  EXPECT_NE(0, memcmp(frames[0].rows, frames[1].rows, sizeof(frames[0].rows)));
+  EXPECT_NE(0, memcmp(frames[1].rows, frames[2].rows, sizeof(frames[1].rows)));
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// How well we heard the last hop of the packet: 1 to 4 bars from its SNR, none if that isn't known
+TEST(LiveSignal, BarsFromSnr) {
+  static MapView m;
+  m = MapView();
+  liveNodes(m);
+  const struct { float rssi, snr; int bars; } cases[] = {
+    { -80, 9, 4 }, { -90, 5, 4 }, { -95, 4.9f, 3 }, { -100, 0, 3 }, { -105, -0.5f, 2 }, { -110, -7, 2 }, { -115, -7.5f, 1 },
+    { -120, -18, 1 }, { 0, 6, 0 },
+  };
+  uint32_t ms = 1000;
+  for (auto& c : cases) {
+    m.setSaver(MapView::SAVER_LIVE_RADAR);
+    m.liveReset(ms);
+    m.onPacket("Advert", NULL, PATH3, 3, 1, ms, c.rssi, c.snr, MapView::PKT_ADVERT);
+    m.renderIdle(ms += 50, 1000, "", "", false);
+    ASSERT_TRUE(m.liveShowing() != NULL);
+    EXPECT_EQ(c.bars, m.liveShowing()->bars) << c.snr;
+    m.leaveIdle();
+    ms += 60000;
+  }
+}
+
+// The bars are drawn before the hops, also with a long name, the replay tag, on the map and on the radar
+TEST(LiveSignal, BarsFitBesideTheHops) {
+  const int clips = clipped;
+  TestMap map;
+  const char* const labels[] = { "Advert", "A very long name of a node that slides by in the caption" };
+  for (int with_map = 0; with_map < 2; with_map++) {
+    for (int tool = 0; tool < 2; tool++) {
+      for (const char* label : labels) {
+        for (float snr : { 8.0f, -12.0f }) {
+          static MapView m;
+          m = MapView();
+          if (with_map) ASSERT_TRUE(m.openMap(map.data, sizeof(map.data)));
+          liveNodes(m);
+          m.setSaver(with_map ? MapView::SAVER_LIVE : MapView::SAVER_LIVE_RADAR);
+          m.setLiveTool(tool);
+          uint32_t ms = 1000;
+          if (tool) { m.onPacket(label, NULL, PATH3, 3, 1, ms, -90, snr); ms += 5 * 60000; }   // replayed
+          m.liveReset(ms);
+          if (!tool) m.onPacket(label, NULL, PATH3, 3, 1, ms, -90, snr);
+          for (int f = 0; f < 30; f++) m.renderIdle(ms += 50, 1000, "", "", true);
+          ASSERT_TRUE(m.liveShowing() != NULL);
+          const int w = MapCanvas::textWidth(font_small, "3 hops") + 5, x = MapCanvas::W - w - 12;
+          // the tallest bar is up when it's heard well, only its foot when not
+          EXPECT_EQ(snr > 0, litIn(m.canvas(), x + 9, 54, x + 10, 57) > 0) << label << " " << snr;
+          EXPECT_GT(litIn(m.canvas(), x + 9, 60, x + 10, 60), 0);
+          EXPECT_EQ(0, litIn(m.canvas(), x - 1, 53, x - 1, 63)) << "the name runs into the bars";
+          m.setLiveTool(false);
+          m.leaveIdle();
+        }
+      }
+    }
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// The radar trail skips most pixels without atan2f, and the rings are kept: drawn exactly as before. Every saver for
+// a minute, and the radar page, compared frame by frame with the slow way (MAPVIEW_CHECK_TRAIL)
+TEST(Speed, RadarTrailAndRingsAreExact) {
+  for (int s = 0; s < MapView::SAVER_COUNT; s++) {
+    for (int heading = 0; heading < 2; heading++) {
+      static MapView m;
+      m = MapView();
+      liveNodes(m);
+      m.setSaver((uint8_t)s);
+      uint32_t ms = 1000;
+      m.liveReset(ms);
+      for (int f = 0; f < 1200; f++) {
+        ms += 50;
+        if (heading && f % 20 == 0) m.onMotion(1.4f, (float)((f / 20 * 37) % 360), ms);   // the radar turns
+        if (f % 80 == 5) m.onPacket("Advert", NULL, PATH3, 3, 1, ms, -90, 5);
+        m.renderIdle(ms, 1000, "12:00", "Mon 1 Jan", false);
+      }
+      m.leaveIdle();
+      for (int f = 0; f < 200; f++) m.renderPage(ms += 50, 1000, 1, 3, true);
+      if (s == MapView::SAVER_RADAR || s == MapView::SAVER_LIVE_RADAR) EXPECT_GT(m.trail_checks, 2000u) << s;
+      EXPECT_EQ(0u, m.trail_mismatches) << "saver " << s << " heading " << heading;
+    }
+  }
+}
+
+// Idle frames that look like the one before come slower, up to 250 ms apart. A frame drawn after a wait looks like
+// one drawn at every 50 ms would (compared with a copy that draws now), and none is late by more than that
+TEST(Speed, StillIdleFramesComeSlower) {
+  TestMap map;
+  for (int with_map = 0; with_map < 2; with_map++) {
+    for (int s = 0; s < MapView::SAVER_COUNT; s++) {
+      if (s == MapView::SAVER_STATUS) continue;   // drawn by UITask
+      static MapView m, now;
+      m = MapView();
+      if (with_map) ASSERT_TRUE(m.openMap(map.data, sizeof(map.data)));
+      liveNodes(m);
+      m.setSaver((uint8_t)s);
+      uint32_t ms = 1000, next = 0;
+      m.liveReset(ms);
+      MapCanvas shown;
+      int renders = 0, late = 0, worst = 0;
+      for (int f = 0; f < 2400; f++) {   // two minutes
+        ms += 50;
+        if (f % 600 == 5) m.onPacket("Advert", NULL, PATH3, 3, 1, ms, -90, 5);
+        if (f == 0 || (int32_t)(ms - next) >= 0) {
+          const int wait = m.renderIdle(ms, 1000 + ms / 1000, "12:00", "Mon 1 Jan", false);
+          EXPECT_GE(wait, 50);
+          EXPECT_LE(wait, 250);
+          next = ms + wait;
+          shown = m.canvas();
+          renders++;
+        }
+        now = m;
+        now.renderIdle(ms, 1000 + ms / 1000, "12:00", "Mon 1 Jan", false);
+        if (memcmp(now.canvas().rows, shown.rows, sizeof(shown.rows)) != 0) late += 50; else late = 0;
+        worst = std::max(worst, late);
+      }
+      EXPECT_LE(worst, 200) << "saver " << s << " map " << with_map;
+      if (s == MapView::SAVER_TOUR && !with_map) EXPECT_LT(renders, 1200) << "the compass hardly moves";
+      m.leaveIdle();
+    }
+  }
 }
 
 int main(int argc, char** argv) {

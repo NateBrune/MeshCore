@@ -36,6 +36,11 @@ public:
   static const int MAX_NODES = 96;
   static const int NAMES_MAX = 5;   // names on the zoomed in radar
   static const int MAX_ROUTE = 12;
+  // What a packet is, for what Live shows: all of them (0), or only one kind (setLiveFilter())
+  enum PacketKind : uint8_t { PKT_OTHER, PKT_MESSAGE, PKT_ADVERT, PKT_KINDS };
+#ifdef MAPVIEW_CHECK_TRAIL
+  uint32_t trail_checks = 0, trail_mismatches = 0;   // radar trails and rings compared with how they were drawn, and those that differed
+#endif
 
   struct Node {
     float lat, lon;
@@ -52,6 +57,8 @@ public:
     float lat[MAX_ROUTE], lon[MAX_ROUTE];
     uint8_t len;          // 1 if only our own position is known
     uint8_t hops;         // including those that have no known position
+    uint8_t kind;         // PacketKind, 2.0 only
+    uint8_t bars;         // 1 to 4: how well we heard its last hop, 0 = not known. 2.0 only
     uint32_t start;
     char label[28];
   };
@@ -450,6 +457,7 @@ private:
     memcpy(base, cv.rows, sizeof(base));
     base_cam = cam;
     base_cx = cx;
+    rings_r = -1;   // 'water' has the map's now
   }
 
   // The more important, the more solid
@@ -1006,7 +1014,7 @@ private:
   void drawTrails(uint32_t ms, bool brief = false) {
     for (int k = 0; k < MAX_ROUTES; k++) {   // the newest on top
       const Route& r = routes[(next_route + k) % MAX_ROUTES];
-      if (r.len < 2) continue;
+      if (r.len < 2 || liveHides(r)) continue;
       const uint32_t age = ms - r.start, run = (r.len - 1) * HOP_MS;
       if (age < run || brief) {
         if (age < run + HOP_MS + TRAIL_MS) drawTrail(r, age);
@@ -1027,7 +1035,7 @@ private:
   }
   void drawPackets(uint32_t ms) {
     for (auto& r : routes) {
-      if (r.len > 0 && ms - r.start < r.len * HOP_MS + PULSE_MS) drawRoute(r, ms - r.start);
+      if (r.len > 0 && ms - r.start < r.len * HOP_MS + PULSE_MS && !liveHides(r)) drawRoute(r, ms - r.start);
     }
   }
 
@@ -1139,32 +1147,98 @@ private:
     cv.disc(x, y, 5.2f, MapCanvas::CLEAR);
     cv.text(font_bold, x - 3, y + 4, "N");
   }
+  // The rings of the radar: the range and half of it. They stay the same while the radar does, so the 2.0 builds keep
+  // them in 'water' (a radar has no map), and 'base' holds the picture meanwhile; both are made again for the next map
+  float rings_r = -1;   // of the rings in 'water', -1: none there
+  int rings_cx = 0, rings_cy = 0;
+  bool rings_box = false;
+  void ringCircles(MapCanvas& c, bool box) const {
+    c.circle(cx, cy, box ? radar_r - 3 : radar_r, MapCanvas::SET, box ? 3 : 1);
+    c.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
+  }
+  void drawRings(bool box) {
+#if MAP_OVERLAY
+  #ifdef MAPVIEW_CHECK_TRAIL
+    MapCanvas ref = cv;   // tests: drawn as they were, to compare
+    ringCircles(ref, box);
+  #endif
+    if (rings_r != radar_r || rings_cx != cx || rings_cy != cy || rings_box != box) {
+      memcpy(base, cv.rows, sizeof(base));
+      cv.clear();
+      ringCircles(cv, box);
+      memcpy(water, cv.rows, sizeof(water));
+      memcpy(cv.rows, base, sizeof(base));
+      base_cx = -1;   // the map is made again
+      rings_r = radar_r; rings_cx = cx; rings_cy = cy; rings_box = box;
+    }
+    for (int y = 0; y < MapCanvas::H; y++) {
+      for (int w = 0; w < 4; w++) cv.rows[y][w] |= water[y][w];
+    }
+  #ifdef MAPVIEW_CHECK_TRAIL
+    trail_checks++;
+    if (memcmp(ref.rows, cv.rows, sizeof(cv.rows)) != 0) trail_mismatches++;
+  #endif
+#else
+    (void)box;
+    cv.circle(cx, cy, radar_r);
+    cv.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
+#endif
+  }
   void drawRadar(uint32_t ms, uint32_t now, bool trails = true) {
     const float sweep = sweepAt(ms);
     const int n = (int)radar_r;
     const bool box = boxed();
     const int j0 = box ? by0 - cy : -n, j1 = box ? by1 - cy : n;
     const int i0 = box ? bx0 - cx : -n, i1 = box ? bx1 - cx : n;
-    for (int j = j0; j <= j1; j++) {   // fading trail behind the beam
+#ifdef MAPVIEW_CHECK_TRAIL
+    MapCanvas ref = cv;   // tests: the trail as it was drawn before pixels were skipped, to compare
+    for (int j = j0; j <= j1; j++) {
       for (int i = i0; i <= i1; i++) {
         if (!box && i * i + j * j > radar_r * radar_r) continue;
+        float a = sweep - atan2f(i, -j);
+        if (a < 0) a += 6.28319f;
+        if (a >= 6.28319f) a -= 6.28319f;
+        if (a < 1.1f && MapCanvas::dither(cx + i, cy + j, 0.42f * (1 - a / 1.1f))) ref.pixel(cx + i, cy + j);
+      }
+    }
+#endif
+    // The fading trail behind the beam. Its level is at most 0.42, so only the cells of the dither pattern
+    // (MapCanvas::dither()) below 7 can be lit, and each only up to an angle behind the beam: cos² of that angle
+    // plus 0.02 is in 'wedge'. The other pixels are skipped without atan2f; the exact test still decides on the rest.
+    // Only in the 2.0 builds, which have the flash for it
+#if MAP_OVERLAY
+    static const uint8_t cell[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    static const float wedge[7] = { 0.257f, 0.410f, 0.573f, 0.728f, 0.859f, 0.951f, 0.995f };
+#endif
+    const float bs = sinf(sweep), bc = cosf(sweep);
+    for (int j = j0; j <= j1; j++) {
+      for (int i = i0; i <= i1; i++) {
+#if MAP_OVERLAY
+        const int r2 = i * i + j * j, m = cell[(cy + j) & 3][(cx + i) & 3];
+        if ((!box && r2 > radar_r * radar_r) || m > 6) continue;
+        const float behind = -j * bs - i * bc, along = i * bs - j * bc;   // r * sin and r * cos of the angle behind
+        if (along < 0 || along * along < wedge[m] * r2 || (behind < 0 && behind * behind > 0.0004f * r2)) continue;
+#else
+        if (!box && i * i + j * j > radar_r * radar_r) continue;
+#endif
         float a = sweep - atan2f(i, -j);
         if (a < 0) a += 6.28319f;
         if (a >= 6.28319f) a -= 6.28319f;
         if (a < 1.1f && MapCanvas::dither(cx + i, cy + j, 0.42f * (1 - a / 1.1f))) cv.pixel(cx + i, cy + j);
       }
     }
-    if (box) {   // the range, and half of it; the edges of the screen are the rest
-      cv.circle(cx, cy, radar_r - 3, MapCanvas::SET, 3);
-      cv.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
+#ifdef MAPVIEW_CHECK_TRAIL
+    trail_checks++;
+    if (memcmp(ref.rows, cv.rows, sizeof(cv.rows)) != 0) trail_mismatches++;
+#endif
+    drawRings(box);
+    if (box) {   // the edges of the screen are the rest of the range
       if (bx1 < MapCanvas::W - 1) for (int y = by0; y <= by1; y += 2) cv.pixel(bx1 + 1, y);   // beside a panel
-      float ex = cx + 200 * sinf(sweep), ey = cy - 200 * cosf(sweep);
+      float ex = cx + 200 * bs, ey = cy - 200 * bc;
       intoBox(ex, ey, 0);
       cv.line(cx, cy, ex, ey);
     } else {
-      cv.circle(cx, cy, radar_r);
-      cv.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
-      cv.line(cx, cy, cx + radar_r * sinf(sweep), cy - radar_r * cosf(sweep));
+      cv.line(cx, cy, cx + radar_r * bs, cy - radar_r * bc);
     }
     drawNorth(radar_r - 5);
     if (!have_me) return;
@@ -1508,12 +1582,19 @@ private:
     startScene(S_RADAR, ms);   // there's nothing to show yet
   }
 
-  // White on black at the bottom left, with more at the right
-  void caption(const char* left, const char* right, uint32_t age) {
+  // White on black at the bottom left, with more at the right. 'bars': signal bars (drawBars()) before that
+  void caption(const char* left, const char* right, uint32_t age, int bars = 0) {
     int up = age < 300 ? (int)(12 * (1 - age / 300.0f)) : 0, w = right[0] ? MapCanvas::textWidth(font_small, right) + 5 : 0;
+#if MAP_OVERLAY
+    const int bw = bars ? 14 : 0;
+#else
+    const int bw = 0;
+    (void)bars;
+#endif
     cv.rect(0, 52 + up, MapCanvas::W, 12, MapCanvas::CLEAR);
     cv.rect(0, 51 + up, MapCanvas::W, 1, MapCanvas::CLEAR);
-    ticker(font_bold, 1, MapCanvas::W - w, 61 + up, left, age);
+    ticker(font_bold, 1, MapCanvas::W - w - bw, 61 + up, left, age);
+    if (bw) drawBars(MapCanvas::W - w - 12, 61 + up, bars, age);
     if (w) cv.textRight(font_small, MapCanvas::W - 1, 61 + up, right);
   }
 
@@ -1527,12 +1608,12 @@ private:
     cv.line(ax - 4, 46, ax + 6, 58);
     cv.line(ax + 4, 46, ax - 6, 58);
     cv.disc(ax, ay, 2.3f);
-    for (int k = 0; k < 3; k++) {
-      float r = fmodf(age / 60.0f + k * 9, 27) + 4;
-      for (int i = -50; i <= 50; i++) {   // both sides, fading out
-        float a = i * 0.016f;
+    for (int i = -50; i <= 50; i++) {   // both sides, fading out
+      const float a = i * 0.016f, c = cosf(a), s = sinf(a);
+      for (int k = 0; k < 3; k++) {
+        const float r = fmodf(age / 60.0f + k * 9, 27) + 4;
         for (int side = -1; side <= 1; side += 2) {
-          int x = (int)lroundf(ax + side * r * cosf(a)), y = (int)lroundf(ay + r * sinf(a));
+          int x = (int)lroundf(ax + side * r * c), y = (int)lroundf(ay + r * s);
           if (x < 40 && MapCanvas::dither(x, y, 1.25f - r / 31)) cv.pixel(x, y);
         }
       }
@@ -1654,7 +1735,7 @@ private:
           drawRoute(shown, wage % tripLoop(shown));
           if (shown.hops) snprintf(b, sizeof(b), shown.hops == 1 ? "%d hop" : "%d hops", shown.hops);
           else strcpy(b, "direct");
-          caption(shown.label, b, wage);
+          caption(shown.label, b, wage, live ? shown.bars : 0);
           if (live && live_replay) {   // not now: when
             snprintf(a, sizeof(a), "%lum ago", (unsigned long)((ms - shown.start) / 60000));
             int x = cv.text(font_bold, 1, 8, "Replay");
@@ -1673,10 +1754,15 @@ private:
             }
             caption(tour_node.name, b, age);
           } else if (scene == S_LIVE) {   // the newest packet, and how many
-            const Route& r = routes[(next_route + MAX_ROUTES - 1) % MAX_ROUTES];
-            (void)r;
+            uint32_t count = packets;
+#if MAP_OVERLAY
+            if (live_filter) {   // only some: which, and how many of those
+              caption("Listening", live_filter == PKT_MESSAGE ? "messages only" : "adverts only", age);
+              count = heard_kind[live_filter];
+            } else
+#endif
             caption("Listening for packets", "", age);
-            snprintf(a, sizeof(a), "%lu", (unsigned long)packets);
+            snprintf(a, sizeof(a), "%lu", (unsigned long)count);
             const int right = unread ? 113 : 127;   // the envelope has the corner then
             cv.rect(right - MapCanvas::textWidth(font_small, a) - 3, 0, MapCanvas::textWidth(font_small, a) + 3, 9, MapCanvas::CLEAR);
             cv.textRight(font_small, right, 7, a);
@@ -2196,12 +2282,20 @@ public:
     'hash_size' bytes each. Hashes are short and can match more than one node, so the one closest to the next hop is used.
     'rssi' and 'snr' tell how well it was received, 0 if that's not known.
   */
-  void onPacket(const char* label, const uint8_t* source, const uint8_t* path, int hops, int hash_size, uint32_t ms, float rssi = 0, float snr = 0) {
+  void onPacket(const char* label, const uint8_t* source, const uint8_t* path, int hops, int hash_size, uint32_t ms, float rssi = 0, float snr = 0,
+                uint8_t kind = PKT_OTHER) {
     packets++;
     Route r;
     r.len = 0;
     r.hops = hops;
     r.start = ms;
+#if MAP_OVERLAY
+    r.kind = kind < PKT_KINDS ? kind : PKT_OTHER;
+    heard_kind[r.kind]++;
+    r.bars = !(rssi < 0) ? 0 : snr >= 5 ? 4 : snr >= 0 ? 3 : snr >= -7 ? 2 : 1;   // LoRa decodes down to about -20 dB
+#else
+    (void)kind;
+#endif
     cleanName(r.label, sizeof(r.label), label);
 
     bool known = have_me;
@@ -2235,10 +2329,12 @@ public:
       t = r.lon[i]; r.lon[i] = r.lon[j]; r.lon[j] = t;
     }
 #if MAP_OVERLAY
-    trips[next_trip] = r;   // for Live
-    next_trip = (next_trip + 1) % MAX_TRIPS;
-    if (num_trips < MAX_TRIPS) num_trips++;
-    trips_in++;
+    if (liveShows(r)) {   // for Live. Others don't light it up, nor are they replayed
+      trips[next_trip] = r;
+      next_trip = (next_trip + 1) % MAX_TRIPS;
+      if (num_trips < MAX_TRIPS) num_trips++;
+      trips_in++;
+    }
 #endif
     if (r.len == 1 && have_me) r.start += (hops < 6 ? hops + 1 : 7) * HOP_MS;   // when drawChain() gets to us
     routes[next_route] = r;
@@ -2539,7 +2635,19 @@ public:
   // When packets come faster than they play, the newest ones go first, and none is shown later than this
   static const uint32_t LIVE_LATE_MS = 45000;
   int liveWaiting() const { return trips_in - live_seen < (uint32_t)num_trips ? (int)(trips_in - live_seen) : num_trips; }
+  uint8_t live_filter = 0;              // 0: all packets, else only this PacketKind
+  uint32_t heard_kind[PKT_KINDS] = {};  // packets of each kind
+  bool liveShows(const Route& r) const { return live_filter == 0 || r.kind == live_filter; }
 #endif
+  // Live with a filter: the packets of other kinds don't cross the map either
+  bool liveHides(const Route& r) const {
+#if MAP_OVERLAY
+    return idle_on && scene == S_LIVE && !liveShows(r);
+#else
+    (void)r;
+    return false;
+#endif
+  }
   uint32_t live_at = 0;       // when the one shown started
   uint32_t live_quiet = 0;    // since when nothing is shown
   uint32_t replay_from = 0;   // the last one replayed
@@ -2599,6 +2707,33 @@ public:
     live_playing = replaying = false;
   }
   void setLiveTool(bool tool) { live_tool = tool; }
+  // What Live shows from now on: 0 = all packets, else only that PacketKind. Those of other kinds that were kept
+  // for the replay are let go
+  void setLiveFilter(uint8_t f) {
+#if MAP_OVERLAY
+    f = f < PKT_KINDS ? f : 0;
+    if (f == live_filter) return;
+    live_filter = f;
+    const int first = (next_trip - num_trips + MAX_TRIPS) % MAX_TRIPS;
+    int k = 0;
+    for (int i = 0; i < num_trips; i++) {   // in order, the ones to keep closer together
+      const Route& t = trips[(first + i) % MAX_TRIPS];
+      if (liveShows(t)) trips[(first + k++) % MAX_TRIPS] = t;
+    }
+    num_trips = k;
+    next_trip = (first + k) % MAX_TRIPS;
+    live_seen = trips_in;   // nothing is news now
+#else
+    (void)f;
+#endif
+  }
+  uint8_t liveFilter() const {
+#if MAP_OVERLAY
+    return live_filter;
+#else
+    return 0;
+#endif
+  }
   bool liveTool() const { return live_tool; }
   bool livePending() const {
 #if MAP_OVERLAY
@@ -2611,6 +2746,28 @@ public:
   bool mapInstalled() const { return pack.numAreas() > 0; }
 
   // ---- idle show
+
+#if MAP_OVERLAY
+  // Frames that look like the one before come slower, up to IDLE_SLOW_MS apart: less to draw and to send to the
+  // screen, while a radar beam stops, the trails have faded or nothing moves. Never later than the next thing that's
+  // known to change: the fading out, the end of a stop of the beam, the next ping from us, the envelope blinking
+  enum { IDLE_FAST_MS = 50, IDLE_SLOW_MS = 250 };
+  uint32_t frame_sum = 0;
+  uint16_t idle_wait = IDLE_FAST_MS;
+  int idleWait(uint32_t ms, uint32_t left) {
+    uint32_t sum = 2166136261UL;
+    for (auto& row : cv.rows) for (uint32_t w : row) sum = (sum ^ w) * 16777619UL;
+    idle_wait = sum != frame_sum ? IDLE_FAST_MS : idle_wait * 2 < IDLE_SLOW_MS ? idle_wait * 2 : IDLE_SLOW_MS;
+    frame_sum = sum;
+    uint32_t wait = idle_wait;
+    if (left > FADE_MS && left - FADE_MS < wait) wait = left - FADE_MS;
+    if (beamStops() && (int32_t)(beam_hold - ms) > 0 && beam_hold - ms < wait) wait = beam_hold - ms;
+    if (beamStops() && ms - beam_from < NAME_PAUSE_MS && beam_from + NAME_PAUSE_MS - ms < wait) wait = beam_from + NAME_PAUSE_MS - ms;   // a name slides
+    if (3600 - ms % 3600 < wait) wait = 3600 - ms % 3600;   // drawReach()
+    if (unread && 700 - ms % 700 < wait) wait = 700 - ms % 700;
+    return wait > IDLE_FAST_MS ? (int)wait : IDLE_FAST_MS;
+  }
+#endif
 
   // 'clock' is empty if the time isn't known. 'has_unread': messages are waiting
   int renderIdle(uint32_t ms, uint32_t now, const char* clock, const char* date, bool has_unread) {
@@ -2639,7 +2796,11 @@ public:
         cv.line(126, 2, 123, 5);
       }
     }
+#if MAP_OVERLAY
+    return idleWait(ms, left);
+#else
     return 50;
+#endif
   }
   void leaveIdle() { idle_on = false; cam_ready = false; }
   // Which part of the show, from now on. The radar on its own turns slower, to follow it
