@@ -164,6 +164,10 @@ public:
   int  sendAnonReq(const ContactInfo& recipient, const uint8_t* data, uint8_t len, uint32_t& tag, uint32_t& est_timeout);
   int  sendRequest(const ContactInfo& recipient, uint8_t req_type, uint32_t& tag, uint32_t& est_timeout);
   int  sendRequest(const ContactInfo& recipient, const uint8_t* req_data, uint8_t data_len, uint32_t& tag, uint32_t& est_timeout);
+  // A trace along 'path' (1-byte hashes), as the app's trace command sends: a ping from the device itself.
+  // The answer comes to onTraceRecv()
+  uint8_t last_text_hash[MAX_HASH_SIZE];   // of the last text sent: its repeats have the same
+  bool sendTracePath(const uint8_t* path, uint8_t path_len, uint32_t& tag, uint32_t& est_timeout);
   bool shareContactZeroHop(const ContactInfo& contact);
   uint8_t exportContact(const ContactInfo& contact, uint8_t dest_buf[]);
   bool importContact(const uint8_t src_buf[], uint8_t len);

@@ -1159,6 +1159,9 @@ void MyMesh::handleCmdFrame(size_t len) {
           expected_ack_table[next_ack_idx].contact = recipient;
           next_ack_idx = (next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
         }
+        if (_listener && txt_type == TXT_TYPE_PLAIN) {
+          _listener->onTextSent(false, recipient->id.pub_key, recipient->name, text, expected_ack, est_timeout);
+        }
 
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = (result == MSG_SEND_SENT_FLOOD) ? 1 : 0;
@@ -1188,6 +1191,13 @@ void MyMesh::handleCmdFrame(size_t len) {
       ChannelDetails channel;
       bool success = getChannel(channel_idx, channel);
       if (success && sendGroupMessage(msg_timestamp, channel.channel, _prefs.node_name, text, len - i)) {
+        if (_listener) {
+          char copy[MAX_TEXT_LEN + 1];   // not ended in the frame
+          int n = len - i < MAX_TEXT_LEN ? len - i : MAX_TEXT_LEN;
+          memcpy(copy, text, n);
+          copy[n] = 0;
+          _listener->onTextSent(true, &channel_idx, channel.name, copy, 0, 0);
+        }
         writeOKFrame();
       } else {
         writeErrFrame(ERR_CODE_NOT_FOUND); // bad channel_idx

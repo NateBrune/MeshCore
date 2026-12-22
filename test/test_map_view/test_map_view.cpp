@@ -2,6 +2,8 @@
 
 #include <vector>
 
+#define MAPCANVAS_CLIP_CHECK 1   // text that runs off the screen fails the tests
+#define MAP_OVERLAY 1   // tested here, though only the 2.0 build has it
 #include "../../src/helpers/ui/companion-new/MapView.h"
 
 static uint32_t crc32(const uint8_t* p, size_t len) {
@@ -1023,8 +1025,130 @@ TEST(MapView, RendersAnythingWithoutFailing) {
     EXPECT_GT(count(m.canvas()), 0);
   }
 }
+TEST(MapView, BreadcrumbsMarksAndSpot) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  EXPECT_EQ(m.crumbCount(), 1);
+  m.setPosition(true, 40.00005f, -75, 1000);   // ~6 m: GPS wander, not a crumb
+  EXPECT_EQ(m.crumbCount(), 1);
+  for (int i = 1; i <= 200; i++) m.setPosition(true, 40 + i * 0.0003f, -75, 1000 + i * 15000);   // ~33 m apart
+  EXPECT_EQ(m.crumbCount(), MapView::CRUMBS);   // the oldest go
+  m.setPosition(false, 0, 0, 9999999);   // lost the fix: nothing added
+  EXPECT_EQ(m.crumbCount(), MapView::CRUMBS);
+  m.setPosition(true, 40 + 200 * 0.0003f, -75, 9999999);
+  add(m, 1, 0, "A", 40.06f, -75.01f);
+  m.renderPage(10000000, 1000, 1, 5);
+  MapCanvas plain = m.canvas();
+  for (int i = 0; i < 100; i++) m.addMark(40 + i * 0.0006f, -75, i % 3 != 0, i - 50.0f);
+  EXPECT_EQ(m.markCount(), MapView::MARKS);
+  m.setSpot(true, 40.03f, -75);
+  m.addMark(40.06f, -75, true, 1e9f);   // out of range SNRs are kept to the ends
+  m.addMark(40.06f, -75, false, -1e9f);
+  m.renderPage(10000100, 1000, 1, 5);
+  EXPECT_NE(0, memcmp(plain.rows, m.canvas().rows, sizeof(plain.rows)));
+  m.setSpot(true, -40, 100);   // far off the screen: no harm
+  m.addMark(-40, 100, true, 0);
+  for (int z = 0; z < 4; z++) { m.onKey(MapView::ENTER, 10000200 + z); m.renderPage(10000300 + z * 100, 1000, 1, 5); }
+}
+
+TEST(MapView, ScreensaversStayWithTheirScene) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < 5; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.01f);
+  for (int sv = 0; sv <= MapView::SAVER_COUNT; sv++) {   // one past the end: the show
+    m.setSaver((uint8_t)sv);
+    EXPECT_EQ(m.getSaver(), sv < MapView::SAVER_COUNT ? sv : MapView::SAVER_SHOW);
+    uint32_t ms = 1000 + sv * 1000000;
+    MapCanvas first;
+    for (int f = 0; f < 200; f++) {   // a minute, with packets
+      ms += 300;
+      if (f % 20 == 5) { const uint8_t path[3] = { 1, 2, 3 }; m.onPacket("Advert", NULL, path, 3, 1, ms, -90, 5); }
+      m.renderIdle(ms, 1000 + ms / 1000, "12:00", "Mon 1 Jan", f > 100);
+      if (f == 0) first = m.canvas();
+    }
+    m.nextInTour(ms);
+    m.renderIdle(ms + 10, 1000, "", "", false);
+    m.leaveIdle();
+  }
+  // the radar on its own doesn't fade out and in: the frame a minute on still has its circle
+  m.setSaver(MapView::SAVER_RADAR);
+  m.renderIdle(5000000, 1000, "", "", false);
+  m.renderIdle(5060000, 1000, "", "", false);
+  int lit = 0;
+  for (int y = 0; y < MapCanvas::H; y++) for (int x = 0; x < MapCanvas::W; x++) lit += m.canvas().get(x, y);
+  EXPECT_GT(lit, 100);
+  m.leaveIdle();
+}
+
+// Live: as a screensaver it waits for a packet, shows it twice and is quiet again. As a tool it replays
+TEST(MapView, LiveShowsEachPacketTwiceThenWaits) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < 5; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.01f);
+  const uint8_t path[3] = { 1, 2, 3 };
+  m.onPacket("Old", NULL, path, 3, 1, 500, -90, 5);
+  m.setSaver(MapView::SAVER_LIVE_RADAR);
+  m.liveReset(1000);
+  EXPECT_FALSE(m.livePending());   // what came before isn't news
+  uint32_t ms = 1000;
+  for (int f = 0; f < 20; f++) m.renderIdle(ms += 100, 1000, "12:00", "Mon 1 Jan", false);
+  EXPECT_GE(m.liveQuietFor(ms), 2000u);
+  m.onPacket("Advert", NULL, path, 3, 1, ms, -90, 5);
+  EXPECT_TRUE(m.livePending());
+  m.renderIdle(ms += 50, 1000, "12:00", "Mon 1 Jan", false);
+  EXPECT_FALSE(m.livePending());
+  EXPECT_EQ(m.liveQuietFor(ms), 0u);   // showing it
+  uint32_t shown = 0;
+  while (m.liveQuietFor(ms) == 0 && shown < 60000) { m.renderIdle(ms += 100, 1000, "12:00", "Mon 1 Jan", false); shown += 100; }
+  EXPECT_GT(shown, 4000u);    // twice, with time to see it
+  EXPECT_LT(shown, 20000u);   // and then it's done
+  // as a tool, quiet: the last half hour again, and it says so
+  m.setLiveTool(true);
+  m.renderIdle(ms += 100, 1000, "12:00", "Mon 1 Jan", false);
+  EXPECT_EQ(m.liveQuietFor(ms), 0u);
+  int lit = 0;
+  for (int x = 0; x < 30; x++) for (int y = 0; y < 9; y++) lit += m.canvas().get(x, y);
+  EXPECT_GT(lit, 20);   // "Replay"
+  m.setLiveTool(false);
+  m.leaveIdle();
+}
+
+// The radar with the details stops its beam on each node long enough to read about it
+TEST(MapView, RadarBeamStopsOnEachNode) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  static const char* const names[] = { "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot" };
+  for (int i = 0; i < 6; i++) add(m, i + 1, 100, names[i], 40 + 0.02f * cosf(i), -75 + 0.02f * sinf(i));
+  m.setSaver(MapView::SAVER_RADAR);
+  uint32_t ms = 1000;
+  m.renderIdle(ms, 1000, "", "", false);
+  std::vector<uint32_t> changes;
+  uint8_t last[1024], now[1024];
+  m.canvas().copyTo(last);
+  int same_right = 0;
+  for (int f = 0; f < 600; f++) {   // a minute
+    m.renderIdle(ms += 100, 1000, "", "", false);
+    m.canvas().copyTo(now);
+    bool differ = false;   // the details, on the right
+    for (int y = 0; y < 8 && !differ; y++) for (int x = 70 / 8; x < 16; x++) differ |= now[y * 16 + x] != last[y * 16 + x];
+    if (differ && f > 20) changes.push_back(ms); else same_right++;   // after it faded in
+    memcpy(last, now, sizeof(now));
+  }
+  for (size_t i = 1; i < changes.size(); i++) EXPECT_GE(changes[i] - changes[i - 1], 3000u) << "a name went by too soon";
+  EXPECT_GE(changes.size(), 3u);
+  m.leaveIdle();
+}
+
+// Every text drawn while the tests ran stays on the screen, unless clipped on purpose
+static int clipped = 0;
+static void onClip(const char* s, int x, int y) {
+  if (clipped++ < 20) fprintf(stderr, "off the screen: \"%s\" at x=%d y=%d\n", s, x, y);
+}
 
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
+  MapCanvas::clipHook() = &onClip;
+  const int r = RUN_ALL_TESTS();
+  if (clipped) fprintf(stderr, "%d texts ran off the screen\n", clipped);
+  return r ? r : clipped ? 1 : 0;
 }

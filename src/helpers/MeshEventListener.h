@@ -22,5 +22,7 @@ public:
     virtual void onTraceRecv(mesh::Packet *pkt, uint32_t tag, uint32_t auth_code, uint8_t flags,
                             const uint8_t *path_snrs, const uint8_t *path_hashes, uint8_t path_len) { }
     virtual void onRawDataRecv(mesh::Packet *pkt) { }
+    // A text the app sent: to a contact ('key' its public key, 'ack' what it acknowledges with), or to a channel ('key' its index)
+    virtual void onTextSent(bool channel, const uint8_t* key, const char* name, const char* text, uint32_t ack, uint32_t est_timeout) { }
     virtual ~MeshEventListener() { }
 };

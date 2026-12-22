@@ -70,6 +70,7 @@ public:
   // After the first tap, until it's clear how many there are (at most about a second).
   // Slow work should wait, to not miss the next one
   bool isCounting() const { return _ready && _taps > 0 && !_reported; }
+  int tapsSoFar() const { return isCounting() ? _taps : 0; }   // to show them as they come
 
   // In thousandths of g, for whoever wants to know how the device moves. Returns false if there's no answer
   bool readAcceleration(int& x, int& y, int& z) {

@@ -114,7 +114,16 @@ public:
     return w;
   }
   // 'y' is the baseline. Pixels left of 'x0' or from 'x1' on aren't drawn. Returns the x position after the text
+#ifdef MAPCANVAS_CLIP_CHECK
+  // Tests: called for text that runs off the left or right edge, unless it was clipped on purpose
+  static void (*&clipHook())(const char* s, int x, int y) { static void (*h)(const char*, int, int) = 0; return h; }
+#endif
   int text(const MapFont& f, int x, int y, const char* s, int mode = SET, int x0 = 0, int x1 = W) {
+#ifdef MAPCANVAS_CLIP_CHECK
+    const char* s0 = s;
+    const int xs = x;
+    bool off = false;
+#endif
     for (; *s; s++) {
       auto g = glyph(f, *s);
       if (!g) continue;
@@ -123,12 +132,23 @@ public:
         if (!(bits[i >> 3] & (0x80 >> (i & 7)))) continue;
         int px = x + g->x + i % g->w;
         if (px >= x0 && px < x1) pixel(px, y - g->y - g->h + i / g->w, mode);
+#ifdef MAPCANVAS_CLIP_CHECK
+        else if (x0 == 0 && x1 == W) off = true;
+#endif
       }
       x += g->advance;
     }
+#ifdef MAPCANVAS_CLIP_CHECK
+    if (off && clipHook()) clipHook()(s0, xs, y);
+#endif
     return x;
   }
-  int textRight(const MapFont& f, int x, int y, const char* s) { return text(f, x - textWidth(f, s), y, s); }
+  // How far right to start text at the left edge, so a first glyph that reaches left of its spot ("#", "y") stays whole
+  static int leftPad(const MapFont& f, const char* s) {
+    auto g = glyph(f, *s);
+    return g && g->x < 0 ? -g->x : 0;
+  }
+  int textRight(const MapFont& f, int x, int y, const char* s, int mode = SET) { return text(f, x - textWidth(f, s), y, s, mode); }
   int textCentered(const MapFont& f, int x, int y, const char* s) { return text(f, x - textWidth(f, s) / 2, y, s); }
 
   // Ordered dithering: true for a share of 'level' (0..1) of all pixels

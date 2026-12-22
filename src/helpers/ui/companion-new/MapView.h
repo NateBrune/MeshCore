@@ -17,9 +17,24 @@
   Doesn't depend on Arduino or the mesh, so that it can be tested on a computer. Times are in milliseconds,
   positions in degrees, the age of nodes in seconds.
 */
+// Where you've walked, range test pings and the marked spot: only with the 2.0 tools, to keep the
+// other builds as they were
+#ifndef MAP_OVERLAY
+  #if defined(UI_V2) && UI_V2
+    #define MAP_OVERLAY 1
+  #else
+    #define MAP_OVERLAY 0
+  #endif
+#endif
+
 class MapView {
 public:
+  enum { CRUMBS = 96, CRUMB_M = 20, MARKS = 48 };
+  // What renderIdle() shows: the whole show, or one part of it for as long as it's up
+  enum Saver : uint8_t { SAVER_SHOW, SAVER_RADAR, SAVER_TOUR, SAVER_LIVE, SAVER_NAMES, SAVER_CLOCK, SAVER_STATUS, SAVER_LIVE_RADAR,
+                         SAVER_COUNT };   // SAVER_LIVE: on the map where there is one
   static const int MAX_NODES = 96;
+  static const int NAMES_MAX = 5;   // names on the zoomed in radar
   static const int MAX_ROUTE = 12;
 
   struct Node {
@@ -61,6 +76,17 @@ private:
   uint32_t anchor_at = 0;
   float speed = 0;            // metres per second, while there's a heading
   float me_lat = 0, me_lon = 0;
+#if MAP_OVERLAY
+  // where we've been: a point every CRUMB_M or so, the newest last
+  float crumb_lat[CRUMBS], crumb_lon[CRUMBS];
+  int crumb_head = 0, num_crumbs = 0;
+  // range test results where they happened, and the marked spot
+  struct Mark { float lat, lon; int8_t snr4; bool hit; };
+  Mark marks[MARKS];
+  int mark_head = 0, num_marks = 0;
+  bool have_spot = false;
+  float spot_lat = 0, spot_lon = 0;
+#endif
   float anchor_lat = 0, anchor_lon = 0, heading = 0;
   uint32_t heading_at = 0;
   bool sure = true, gps_on = true;   // that we didn't turn around since then
@@ -75,6 +101,9 @@ private:
   uint32_t water[MapCanvas::H][4];  // the inner part of it, which is animated
   Cam base_cam = { 0, 0, 0 };
   int base_cx = -1;
+
+  uint32_t sweep_ms = 4000;
+  uint8_t saver = SAVER_SHOW;
 
   static const int MAX_ROUTES = 8;
   Route routes[MAX_ROUTES];
@@ -115,6 +144,21 @@ private:
   int cx = 64, cy = 32;
   float px_lon = 1, px_lat = 1;     // pixels per degree
   float radar_r = 31, radar_range = 1000, radar_rot = 0;
+  bool radar_clip = false;   // leave out the nodes beyond the range
+  bool radar_box = false;    // all of a rectangle, not a circle: far nodes go as far as its edges
+  int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+  bool boxed() const { return MAP_OVERLAY && radar_box; }   // only the 2.0 screens have it
+  // Pulls a point towards the middle until it's in the rectangle, 'margin' pixels from its edges
+  void intoBox(float& x, float& y, int margin) const {
+    const float dx = x - cx, dy = y - cy;
+    float t = 1;
+    if (dx > 0 && x > bx1 - margin) t = fminf(t, (bx1 - margin - cx) / dx);
+    if (dx < 0 && x < bx0 + margin) t = fminf(t, (bx0 + margin - cx) / dx);
+    if (dy > 0 && y > by1 - margin) t = fminf(t, (by1 - margin - cy) / dy);
+    if (dy < 0 && y < by0 + margin) t = fminf(t, (by0 + margin - cy) / dy);
+    x = cx + dx * t;
+    y = cy + dy * t;
+  }
 
   // names and symbols that fit on the current view
   struct Label { uint8_t kind; int16_t x, y, tx, ty; char text[18]; };
@@ -154,9 +198,10 @@ private:
     if (radar) {
       float d, a;
       vectorTo(me_lat, me_lon, lat, lon, d, a);
-      d = fminf(d / radar_range, 1.0f) * (radar_r - 3);
+      d = (boxed() ? d / radar_range : fminf(d / radar_range, 1.0f)) * (radar_r - 3);
       x = cx + d * sinf(a - radar_rot);
       y = cy - d * cosf(a - radar_rot);
+      if (boxed()) intoBox(x, y, 3);
     } else {
       x = cx + wrapLon(lon - cam.lon) * px_lon;
       y = cy - (lat - cam.lat) * px_lat;
@@ -820,7 +865,63 @@ private:
       if (stale) cv.pixel(px, py, MapCanvas::CLEAR);
     }
   }
+#if MAP_OVERLAY
+  // A line of dashes 'on' pixels long, 'off' apart; solid if 'off' is 0. Roads are dotted: this isn't
+  void dashed(float x0, float y0, float x1, float y1, int on, int off, int& phase) {
+    const float len = hypotf(x1 - x0, y1 - y0);
+    if (len > 600) return;   // far off: not worth it
+    const int n = (int)ceilf(len);
+    for (int i = 0; i <= n; i++, phase++) {
+      if (off && phase % (on + off) >= on) continue;
+      const float f = n ? (float)i / n : 0;
+      cv.pixel((int)lroundf(x0 + (x1 - x0) * f), (int)lroundf(y0 + (y1 - y0) * f));
+    }
+  }
+  // Under the nodes: where we've walked, fainter the longer ago; range test pings; the spot
+  void drawOverlay() {
+    float x, y, px = 0, py = 0;
+    int phase = 0;
+    for (int i = 0; i < num_crumbs; i++) {
+      const int k = (crumb_head - num_crumbs + i + CRUMBS) % CRUMBS;
+      project(crumb_lat[k], crumb_lon[k], x, y);
+      const int age = num_crumbs - 1 - i;   // 0: the newest: solid, then dashes further apart
+      if (i > 0 && hypotf(x - px, y - py) < 60) dashed(px, py, x, y, age < 24 ? 1 : 3, age < 24 ? 0 : age < 60 ? 2 : 4, phase);
+      px = x; py = y;
+    }
+    if (num_crumbs && have_me) {   // and on to where we are
+      project(me_lat, me_lon, x, y);
+      if (hypotf(x - px, y - py) < 60) dashed(px, py, x, y, 1, 0, phase);
+    }
+    for (int i = 0; i < num_marks; i++) {
+      const Mark& m = marks[(mark_head - num_marks + i + MARKS) % MARKS];
+      project(m.lat, m.lon, x, y);
+      const int mx = (int)lroundf(x), my = (int)lroundf(y);
+      if (mx < -4 || mx > 131 || my < -4 || my > 67) continue;
+      if (m.hit) {   // bigger, the better it was heard
+        const float snr = m.snr4 / 4.0f, r = snr > 5 ? 3 : snr > -5 ? 2.4f : 1.8f;
+        cv.disc(mx, my, r + 0.7f, MapCanvas::CLEAR);   // a thin edge: the trail runs through them
+        cv.disc(mx, my, r);
+      } else {   // a miss: a small cross
+        cv.rect(mx - 2, my - 2, 5, 5, MapCanvas::CLEAR);
+        for (int d = -1; d <= 1; d++) { cv.pixel(mx + d, my + d); cv.pixel(mx + d, my - d); }
+      }
+    }
+    if (have_spot) {   // a pin, its point on the spot
+      project(spot_lat, spot_lon, x, y);
+      const int sx = (int)lroundf(x), sy = (int)lroundf(y);
+      cv.rect(sx - 4, sy - 10, 9, 9, MapCanvas::CLEAR);
+      cv.rect(sx - 2, sy - 9, 5, 1); cv.rect(sx - 3, sy - 8, 7, 3); cv.rect(sx - 2, sy - 5, 5, 1);
+      cv.rect(sx - 1, sy - 4, 3, 1); cv.rect(sx, sy - 3, 1, 3);
+      cv.pixel(sx, sy - 7, MapCanvas::CLEAR);
+    }
+  }
+
+#endif
+
   void drawNodes(uint32_t ms, uint32_t now, const Node* selected, bool reach = true) {
+#if MAP_OVERLAY
+    if (!idle_on) drawOverlay();   // the show keeps to the mesh
+#endif
     bool small = num_nodes > 30;
     // on opening the page, they appear when a wave from us reaches them
     const uint32_t age = ms - entered_at;
@@ -958,8 +1059,49 @@ private:
   }
   bool headingKnown(uint32_t ms) const { return have_heading && ms - heading_at < 60000; }
 
+  // Where the beam points: once round in sweep_ms
+  float sweepAt(uint32_t ms) const { return ((beamStops() ? beam_t : ms) % sweep_ms) / (float)sweep_ms * 6.28319f; }
+
+  // The radar with the details stops its beam on each node for a while, to read about it. The beam has its own
+  // time then, that stands still on a node
+  enum { BEAM_HOLD_MS = 3500 };
+  uint32_t beam_t = 0, beam_last = 0, beam_hold = 0;
+  uint8_t beam_key[4];
+  bool beam_has = false;
+  bool beamStops() const { return MAP_OVERLAY && saver == SAVER_RADAR && idle_on && scene == S_RADAR; }
+  void advanceBeam(uint32_t ms) {
+    uint32_t dt = beam_last ? ms - beam_last : 0;
+    beam_last = ms;
+    if (dt > 1000) dt = 1000;   // after a pause: no jump
+    if ((int32_t)(ms - beam_hold) < 0) return;   // still on a node
+    const float s0 = sweepAt(ms), step = dt * 6.28319f / sweep_ms;
+    float first = 99;
+    int at = -1;
+    for (int i = 0; i < num_nodes; i++) {   // the first node the beam gets to in this step
+      float off = (nodes[i].dir - radar_rot) - s0;
+      off -= 6.28319f * floorf(off / 6.28319f);
+      if (off > 0 && off <= step && off < first) { first = off; at = i; }
+    }
+    if (at < 0) { beam_t += dt; return; }
+    beam_t += (uint32_t)ceilf(first / 6.28319f * sweep_ms);   // on it, or just past, so it isn't found again
+    beam_hold = ms + BEAM_HOLD_MS;
+    memcpy(beam_key, nodes[at].key, 4);
+    beam_has = true;
+  }
+  const Node* beamNode() const {
+    if (!beam_has) return NULL;
+    for (int i = 0; i < num_nodes; i++) if (memcmp(nodes[i].key, beam_key, 4) == 0) return &nodes[i];
+    return NULL;
+  }
+  // The radar on all of a rectangle. The range is at the edge of the circle that fits in it
+  void setRadarBox(int x0, int y0, int x1, int y1, float range, uint32_t ms) {
+    setRadar((x0 + x1 + 1) / 2, (y0 + y1 + 1) / 2, ((x1 - x0) < (y1 - y0) ? x1 - x0 : y1 - y0) / 2 + 1, range, ms);
+    radar_box = true;
+    bx0 = x0; by0 = y0; bx1 = x1; by1 = y1;
+  }
   void setRadar(int x, int y, float r, float range, uint32_t ms) {
     radar = true;
+    radar_box = false;
     cx = x; cy = y;
     radar_r = r;
     radar_range = range;
@@ -973,26 +1115,39 @@ private:
     cv.text(font_bold, x - 3, y + 4, "N");
   }
   void drawRadar(uint32_t ms, uint32_t now, bool trails = true) {
-    const float sweep = (ms % 4000) / 4000.0f * 6.28319f;
-    int n = (int)radar_r;
-    for (int j = -n; j <= n; j++) {   // fading trail behind the beam
-      for (int i = -n; i <= n; i++) {
-        if (i * i + j * j > radar_r * radar_r) continue;
+    const float sweep = sweepAt(ms);
+    const int n = (int)radar_r;
+    const bool box = boxed();
+    const int j0 = box ? by0 - cy : -n, j1 = box ? by1 - cy : n;
+    const int i0 = box ? bx0 - cx : -n, i1 = box ? bx1 - cx : n;
+    for (int j = j0; j <= j1; j++) {   // fading trail behind the beam
+      for (int i = i0; i <= i1; i++) {
+        if (!box && i * i + j * j > radar_r * radar_r) continue;
         float a = sweep - atan2f(i, -j);
         if (a < 0) a += 6.28319f;
         if (a >= 6.28319f) a -= 6.28319f;
         if (a < 1.1f && MapCanvas::dither(cx + i, cy + j, 0.42f * (1 - a / 1.1f))) cv.pixel(cx + i, cy + j);
       }
     }
-    cv.circle(cx, cy, radar_r);
-    cv.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
-    cv.line(cx, cy, cx + radar_r * sinf(sweep), cy - radar_r * cosf(sweep));
+    if (box) {   // the range, and half of it; the edges of the screen are the rest
+      cv.circle(cx, cy, radar_r - 3, MapCanvas::SET, 3);
+      cv.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
+      if (bx1 < MapCanvas::W - 1) for (int y = by0; y <= by1; y += 2) cv.pixel(bx1 + 1, y);   // beside a panel
+      float ex = cx + 200 * sinf(sweep), ey = cy - 200 * cosf(sweep);
+      intoBox(ex, ey, 0);
+      cv.line(cx, cy, ex, ey);
+    } else {
+      cv.circle(cx, cy, radar_r);
+      cv.circle(cx, cy, (radar_r - 3) / 2, MapCanvas::SET, 3);
+      cv.line(cx, cy, cx + radar_r * sinf(sweep), cy - radar_r * cosf(sweep));
+    }
     drawNorth(radar_r - 5);
     if (!have_me) return;
     if (trails) drawTrails(ms);
     for (int k = 2 * num_nodes - 1; k >= 0; k--) {
       const int i = k % num_nodes;
       if (nodes[i].fav != (k < num_nodes)) continue;
+      if (radar_clip && nodes[i].dist > radar_range) continue;   // zoomed in: not at the edge
       float x, y;
       project(nodes[i].lat, nodes[i].lon, x, y);
       float a = sweep - (nodes[i].dir - radar_rot);
@@ -1005,8 +1160,54 @@ private:
     }
     drawMe(ms);
   }
+  // A distance in few letters: 800m, 1.2k, 12k, 500ft, 1.2mi
+  void shortDistance(char* s, size_t size, float m) const {
+    if (miles) {
+      if (m < 161) snprintf(s, size, "%dft", (int)(m * 0.328084f + 0.5f) * 10);
+      else if (m < 16093) snprintf(s, size, "%.1fmi", m / 1609.34f);
+      else snprintf(s, size, "%dmi", (int)(m / 1609.34f + 0.5f));
+    } else {
+      if (m < 995) snprintf(s, size, "%dm", (int)(m / 10 + 0.5f) * 10);
+      else if (m < 9950) snprintf(s, size, "%.1fk", m / 1000);
+      else snprintf(s, size, "%dk", (int)(m / 1000 + 0.5f));
+    }
+  }
+#if MAP_OVERLAY
+  // The closest few nodes: numbered on the radar, and listed beside it with their names and how far.
+  // The one the beam just passed stands out in the list
+  void drawNames(uint32_t ms, const int* order, int k) {
+    const float sweep = sweepAt(ms);
+    for (int i = 0; i < k; i++) {
+      const Node& nd = nodes[order[i]];
+      float fx, fy;
+      project(nd.lat, nd.lon, fx, fy);
+      char t[28], d[12];
+      snprintf(t, sizeof(t), "%d", i + 1);
+      int x = (int)lroundf(fx) + 3, y = (int)lroundf(fy) + 3;
+      if (x > 60) x -= 10;
+      if (y < 6) y = 6;
+      cv.rect(x - 1, y - 6, 5, 7, MapCanvas::CLEAR);
+      cv.text(font_tiny, x, y, t);
+      // the list
+      float a = sweep - (nd.dir - radar_rot);
+      a -= 6.28319f * floorf(a / 6.28319f);
+      const bool passed = a < 0.8f;
+      const int row = 10 + i * 12, mode = passed ? MapCanvas::CLEAR : MapCanvas::SET;
+      const int right = i == 0 && unread ? 114 : 127;   // the envelope has the corner then
+      if (passed) cv.rect(65, row - 9, right - 65 + 1, 12);
+      cv.text(font_tiny, 67, row - 1, t, mode);
+      shortDistance(d, sizeof(d), nd.dist);
+      for (char* q = d; *q; q++) if (*q >= 'a' && *q <= 'z') *q -= 32;   // the small capitals have no lower case
+      const int dw = MapCanvas::textWidth(font_tiny, d);
+      cv.textRight(font_tiny, right - 1, row - 1, d, mode);
+      snprintf(t, sizeof(t), "%s", nd.name);
+      fitText(font_small, t, right - 1 - dw - 3 - 72);
+      cv.text(font_small, 72, row, t, mode);
+    }
+  }
+#endif
   const Node* lastSwept(uint32_t ms) const {   // the node that the beam passed most recently
-    const float sweep = (ms % 4000) / 4000.0f * 6.28319f;
+    const float sweep = sweepAt(ms);
     const Node* best = NULL;
     float least = 9;
     for (int i = 0; i < num_nodes; i++) {
@@ -1082,6 +1283,7 @@ private:
       uint32_t t = age % (2 * pause + slide);
       at = t < pause ? 0 : t < pause + slide ? (int)((t - pause) / 40) : over;
     }
+    if (at == 0) at = -MapCanvas::leftPad(f, s);   // whole at the start
     cv.text(f, x0 - at, y, s, MapCanvas::SET, x0, x1);
   }
   void drawArrow(int x, int y, float a) {   // 7 x 7 pixels, one of 8 directions
@@ -1161,7 +1363,7 @@ private:
 
   // ---- scenes of the idle show
 
-  enum Scene { S_MAP, S_NODE, S_RADAR, S_COUNT, S_FAR, S_PACKETS, S_CLOCK, S_ROUTE, S_SIGHT };
+  enum Scene { S_MAP, S_NODE, S_RADAR, S_COUNT, S_FAR, S_PACKETS, S_CLOCK, S_ROUTE, S_SIGHT, S_LIVE, S_NAMES, S_RCLOCK };
   static const uint32_t FADE_MS = 350;
   bool idle_on = false;
   int scene_pos = -1, tour_pos = 0;
@@ -1208,12 +1410,14 @@ private:
     }
   }
   void startScene(Scene s, uint32_t ms) {
-    static const uint8_t secs[] = { 9, 9, 12, 6, 6, 6, 7, 9, 9 };
+    static const uint8_t secs[] = { 9, 9, 12, 6, 6, 6, 7, 9, 9, 9, 12, 12 };
     scene = s;
     scene_at = ms;
     scene_ms = secs[s] * 1000UL;
+    if (saver == SAVER_TOUR) scene_ms = 15000;   // time to read it
+    else if (saver != SAVER_SHOW) scene_ms = 0x7FFFFFFF;   // for as long as it's up: no fading in and out
     if (s == S_NODE) {
-      tour_pos = (tour_pos + (num_nodes > 7 ? 5 : 1)) % num_nodes;   // not always the neighbour of the last one
+      tour_pos = (tour_pos + (num_nodes > 7 && saver == SAVER_SHOW ? 5 : 1)) % num_nodes;   // the show: not always the neighbour of the last one
       tour_node = nodes[tour_pos];
     }
     if (s == S_SIGHT) {
@@ -1226,6 +1430,14 @@ private:
     }
   }
   void nextScene(uint32_t ms, bool clock) {
+    switch (saver) {
+      case SAVER_RADAR: startScene(S_RADAR, ms); return;
+      case SAVER_LIVE: case SAVER_LIVE_RADAR: startScene(S_LIVE, ms); return;
+      case SAVER_NAMES: startScene(S_NAMES, ms); return;
+      case SAVER_CLOCK: case SAVER_STATUS: startScene(S_RCLOCK, ms); return;   // the status screen is drawn elsewhere
+      case SAVER_TOUR: startScene(num_nodes ? S_NODE : S_RADAR, ms); return;
+      default: break;
+    }
     static const uint8_t order[] = { S_MAP, S_NODE, S_SIGHT, S_COUNT, S_RADAR, S_CLOCK, S_MAP, S_NODE, S_SIGHT, S_FAR, S_RADAR, S_NODE, S_PACKETS, S_CLOCK };
     for (unsigned i = 0; i < sizeof(order); i++) {
       scene_pos = (scene_pos + 1) % sizeof(order);
@@ -1298,10 +1510,19 @@ private:
       case S_MAP:
       case S_NODE:
       case S_SIGHT:
+      case S_LIVE:
       case S_ROUTE: {
+        const bool live = MAP_OVERLAY && scene == S_LIVE;
+        if (live) liveStep(ms);
+        const bool way = scene == S_ROUTE || (live && live_playing);   // one packet's way, zoomed in on it
+        const uint32_t wage = live ? ms - live_at : age;
         Cam to;
         bool map;
-        if (scene == S_MAP) {
+        if (live && !way) {   // all of the mesh, still, for the packets to cross
+          to = overview(100, 40);
+          to.lat -= 4 * expf(to.z) / M_DEG;   // above the caption
+          map = hasMap(to.lat, to.lon) || !have_me;
+        } else if (scene == S_MAP) {
           to = overview(100, 44);
           map = hasMap(to.lat, to.lon) || !have_me;
           to.z -= 0.18f * age / scene_ms;   // slow zoom
@@ -1319,6 +1540,7 @@ private:
           to.lat -= 6 * expf(to.z) / M_DEG;
           map = hasMap(to.lat, to.lon) || !have_me;
         }
+        if (live && saver == SAVER_LIVE_RADAR && have_me) map = false;
         if (map) {
           if (scene == S_MAP && age > 2500) { cam = to; cam_to = to; cam_time = 0; }
           else flyTo(to, ms, 2200);
@@ -1329,7 +1551,7 @@ private:
             placeLabels({ 1, unread ? (int16_t)11 : (int16_t)1, 126, 49 }, MAX_LABELS, scene == S_SIGHT ? sight_name : NULL, ms);
             drawLabels(ms);
           }
-          if (scene == S_ROUTE) drawTrail(shown, age); else drawTrails(ms, scene != S_MAP);
+          if (way) drawTrail(shown, wage); else drawTrails(ms, scene != S_MAP && scene != S_LIVE);
           drawNodes(ms, now, scene == S_NODE ? findNode(tour_node.key) : NULL);
           if ((scene == S_NODE || scene == S_SIGHT) && arrived(ms)) {
             float x, y;
@@ -1343,24 +1565,35 @@ private:
           break;
         } else {
           float range = overviewRange();
-          if (scene == S_ROUTE) {
+          if (way) {
             float far = 300, d, dir;
             for (int i = 0; i < shown.len; i++) {
               vectorTo(me_lat, me_lon, shown.lat[i], shown.lon[i], d, dir);
               far = fmaxf(far, d);
             }
-            range = niceRange(far);
+            range = niceRange(far * 1.1f);
           }
-          setRadar(64, 25, 25, range, ms);
-          drawRadar(ms, now, scene != S_ROUTE);
-          if (scene == S_ROUTE) drawTrail(shown, age);
+#if MAP_OVERLAY
+          setRadarBox(0, 0, 127, 51, range, ms);   // all of the screen above the caption
+#else
+          if (scene == S_LIVE) setRadar(64, 26, 25, overviewRange(), ms);
+          else setRadar(64, 25, 25, range, ms);
+#endif
+          drawRadar(ms, now, !way);
+          if (way) drawTrail(shown, wage);
         }
-        if (scene == S_ROUTE) {
-          uint32_t loop = shown.len * HOP_MS + 1400;
-          drawRoute(shown, age % loop);
+        if (way) {
+          drawRoute(shown, wage % tripLoop(shown));
           if (shown.hops) snprintf(b, sizeof(b), shown.hops == 1 ? "%d hop" : "%d hops", shown.hops);
           else strcpy(b, "direct");
-          caption(shown.label, b, age);
+          caption(shown.label, b, wage);
+          if (live && live_replay) {   // not now: when
+            snprintf(a, sizeof(a), "%lum ago", (unsigned long)((ms - shown.start) / 60000));
+            int x = cv.text(font_bold, 1, 8, "Replay");
+            cv.rect(0, 0, x + 4 + MapCanvas::textWidth(font_small, a) + 2, 10, MapCanvas::CLEAR);
+            x = cv.text(font_bold, 1, 8, "Replay");
+            cv.text(font_small, x + 4, 8, a);
+          }
         } else {
           drawPackets(ms);
           if (scene == S_NODE) {
@@ -1371,6 +1604,14 @@ private:
               formatAge(b, sizeof(b), now, tour_node.heard);
             }
             caption(tour_node.name, b, age);
+          } else if (scene == S_LIVE) {   // the newest packet, and how many
+            const Route& r = routes[(next_route + MAX_ROUTES - 1) % MAX_ROUTES];
+            (void)r;
+            caption("Listening for packets", "", age);
+            snprintf(a, sizeof(a), "%lu", (unsigned long)packets);
+            const int right = unread ? 113 : 127;   // the envelope has the corner then
+            cv.rect(right - MapCanvas::textWidth(font_small, a) - 3, 0, MapCanvas::textWidth(font_small, a) + 3, 9, MapCanvas::CLEAR);
+            cv.textRight(font_small, right, 7, a);
           } else if (scene == S_SIGHT) {
             b[0] = 0;
             if (have_me) {
@@ -1385,30 +1626,95 @@ private:
         break;
       }
       case S_RADAR: {
+#if MAP_OVERLAY
+        setRadarBox(0, 0, 63, 63, overviewRange(), ms);
+#else
         setRadar(32, 32, 31, overviewRange(), ms);
+#endif
+        if (beamStops()) advanceBeam(ms);
         drawRadar(ms, now);
         drawPackets(ms);
-        const Node* n = lastSwept(ms);
+        const Node* n = beamStops() ? beamNode() : lastSwept(ms);
+        if (beamStops() && !n) n = lastSwept(ms);
         if (n) {
+          if (beamStops()) {   // which one it is
+            float x, y;
+            project(n->lat, n->lon, x, y);
+            cv.circle((int)lroundf(x), (int)lroundf(y), 5);
+          }
           drawDetails(*n, now);
         } else {
-          cv.text(font_title, 70, 30, "Listening");
+          cv.textCentered(font_bold, 97, 30, "Listening");   // the right half, by the radar
         }
         break;
       }
-      case S_COUNT:
-        drawFact(age, num_nodes, NULL, NULL, "mesh radios", "No internet.");
+#if MAP_OVERLAY
+      case S_NAMES: {   // zoomed in on the closest few, with their names and how far
+        int order[NAMES_MAX], k = 0;
+        for (int i = 0; i < num_nodes; i++) {   // the closest few, as of now
+          int j = k < NAMES_MAX ? k++ : NAMES_MAX;
+          if (j == NAMES_MAX && nodes[i].dist >= nodes[order[NAMES_MAX - 1]].dist) continue;
+          if (j == NAMES_MAX) j--;
+          for (; j > 0 && nodes[order[j - 1]].dist > nodes[i].dist; j--) order[j] = order[j - 1];
+          order[j] = i;
+        }
+        const float range = niceRange(k ? fmaxf(nodes[order[k - 1]].dist * 1.1f, 100) : 1000);
+        setRadarBox(0, 0, 63, 63, range, ms);
+        drawRadar(ms, now, false);
+#if MAP_OVERLAY
+        if (k == 0 || !have_me) cv.textCentered(font_bold, 97, 30, "Listening");
+        else drawNames(ms, order, k);
+#endif
         break;
+      }
+      case S_RCLOCK: {   // the time, and how many are around
+        setRadarBox(0, 0, 63, 63, overviewRange(), ms);
+        drawRadar(ms, now);
+        drawPackets(ms);
+        if (clock[0]) {   // the digits of the distances, and a colon of two dots
+          char hh[4] = { clock[0], clock[1], 0 }, mm[4] = { clock[3], clock[4], 0 };
+          const int w1 = MapCanvas::textWidth(font_num, hh), w = w1 + 5 + MapCanvas::textWidth(font_num, mm);
+          const int x = 97 - w / 2;
+          cv.text(font_num, x, 26, hh);
+          cv.rect(x + w1 + 1, 15, 2, 2);
+          cv.rect(x + w1 + 1, 22, 2, 2);
+          cv.text(font_num, x + w1 + 5, 26, mm);
+          cv.textCentered(font_small, 97, 37, date);
+        }
+        int recent = 0;
+        for (int i = 0; i < num_nodes; i++) recent += nodes[i].heard && now - nodes[i].heard < 3600;
+        snprintf(b, sizeof(b), num_nodes == 1 ? "%d node" : "%d nodes", num_nodes);
+        cv.textCentered(font_bold, 97, clock[0] ? 51 : 30, b);
+        snprintf(b, sizeof(b), "%d heard in 1h", recent);
+        fitText(font_small, b, 62);
+        cv.textCentered(font_small, 97, clock[0] ? 61 : 40, b);
+        break;
+      }
+#endif
+      case S_COUNT:
+      {
+        int recent = 0;
+        for (int i = 0; i < num_nodes; i++) recent += nodes[i].heard && now - nodes[i].heard < 3600;
+        snprintf(b, sizeof(b), "%d heard in 1 h", recent);
+        drawFact(age, num_nodes, NULL, NULL, "nodes on the map", b);
+        break;
+      }
       case S_FAR: {
         const Node& n = nodes[num_nodes - 1];
         const char* unit = formatDistance(a, sizeof(a), n.dist);
+        char c2[24], ago[8];
+        formatAge(ago, sizeof(ago), now, n.heard);
+        snprintf(c2, sizeof(c2), "%s, heard %s", direction(n.dir), ago);
         snprintf(b, sizeof(b), "to %.20s", n.name);
-        drawFact(age, 0, a, unit, b, "No cell towers.");
+        drawFact(age, 0, a, unit, b, c2);
         break;
       }
       case S_PACKETS:
-        drawFact(age, packets, NULL, NULL, "packets heard", "All by radio.");
+      {
+        snprintf(b, sizeof(b), "in %luh %02lum", (unsigned long)(ms / 3600000UL), (unsigned long)(ms / 60000UL % 60));
+        drawFact(age, packets, NULL, NULL, "packets heard", b);
         break;
+      }
       case S_CLOCK: {
         int w = MapCanvas::textWidth(font_big, clock), x = 64 - w / 2;
         for (const char* p = clock; *p; p++) {
@@ -1700,6 +2006,13 @@ public:
     }
   }
   bool isHeadingSure() const { return sure; }
+  // For other screens: is this node (public key prefix) here, and choose it as if picked on the map
+  bool hasNode(const uint8_t* key) const { return findIndex(key) >= 0; }
+  bool selectNode(const uint8_t* key, uint32_t ms) {
+    int i = findIndex(key);
+    if (i >= 0) select(i, ms);
+    return i >= 0;
+  }
 
   // or from the change of the position, without these measurements
   void setPosition(bool valid, float lat, float lon, uint32_t ms) {
@@ -1723,7 +2036,36 @@ public:
     }
     have_me = valid;
     me_lat = lat; me_lon = lon;
+#if MAP_OVERLAY
+    if (valid) {   // a breadcrumb, if we've moved on
+      const int last = (crumb_head - 1 + CRUMBS) % CRUMBS;
+      if (num_crumbs == 0 || between(crumb_lat[last], crumb_lon[last], lat, lon) >= CRUMB_M) {
+        crumb_lat[crumb_head] = lat; crumb_lon[crumb_head] = lon;
+        crumb_head = (crumb_head + 1) % CRUMBS;
+        if (num_crumbs < CRUMBS) num_crumbs++;
+      }
+    }
+#endif
   }
+
+#if MAP_OVERLAY
+  // A range test ping: answered or not, here
+  void addMark(float lat, float lon, bool hit, float snr) {
+    Mark& m = marks[mark_head];
+    m.lat = lat; m.lon = lon; m.hit = hit;
+    m.snr4 = (int8_t)(snr < -32 ? -128 : snr > 31 ? 124 : snr * 4);
+    mark_head = (mark_head + 1) % MARKS;
+    if (num_marks < MARKS) num_marks++;
+  }
+  void setSpot(bool valid, float lat, float lon) { have_spot = valid; spot_lat = lat; spot_lon = lon; }
+  int crumbCount() const { return num_crumbs; }
+  int markCount() const { return num_marks; }
+#else
+  void addMark(float, float, bool, float) { }
+  void setSpot(bool, float, float) { }
+  int crumbCount() const { return 0; }
+  int markCount() const { return 0; }
+#endif
 
   // Replaces all nodes: call clearNodes(), then addNode() for each. Keeps favorites and the closest ones, sorted by distance
   void clearNodes() { num_nodes = 0; }
@@ -1803,12 +2145,17 @@ public:
       float t = r.lat[i]; r.lat[i] = r.lat[j]; r.lat[j] = t;
       t = r.lon[i]; r.lon[i] = r.lon[j]; r.lon[j] = t;
     }
+#if MAP_OVERLAY
+    trips[next_trip] = r;   // for Live
+    next_trip = (next_trip + 1) % MAX_TRIPS;
+    if (num_trips < MAX_TRIPS) num_trips++;
+#endif
     if (r.len == 1 && have_me) r.start += (hops < 6 ? hops + 1 : 7) * HOP_MS;   // when drawChain() gets to us
     routes[next_route] = r;
     next_route = (next_route + 1) % MAX_ROUTES;
 
     // the idle show follows a packet now and then
-    if (idle_on && r.len > 1 && scene != S_ROUTE && (routed_at == 0 || ms - routed_at > 25000)) {
+    if (idle_on && saver == SAVER_SHOW && r.len > 1 && scene != S_ROUTE && (routed_at == 0 || ms - routed_at > 25000)) {
       shown = r;
       routed_at = ms;
       startScene(S_ROUTE, ms);
@@ -2090,6 +2437,84 @@ public:
     return 50;
   }
 
+  // ---- Live: each packet's way, zoomed in on it, twice. As a tool it replays the last half hour when it's quiet
+
+#if MAP_OVERLAY
+  static const int MAX_TRIPS = 20;
+  Route trips[MAX_TRIPS];   // the last packets, when they came ('start')
+  int num_trips = 0, next_trip = 0;
+#endif
+  uint32_t live_last = 0;     // the newest packet shown, or when Live started
+  uint32_t live_at = 0;       // when the one shown started
+  uint32_t live_quiet = 0;    // since when nothing is shown
+  uint32_t replay_from = 0;   // the last one replayed
+  bool live_playing = false, live_replay = false, replaying = false, live_tool = false;
+  static uint32_t tripLoop(const Route& r) { return r.len * HOP_MS + 1400; }
+#if MAP_OVERLAY
+  const Route& trip(int i) const { return trips[(next_trip - num_trips + i + MAX_TRIPS) % MAX_TRIPS]; }   // 0: the oldest
+#endif
+  bool pickTrip(uint32_t ms) {
+#if MAP_OVERLAY
+    int first = -1, waiting = 0;
+    for (int i = 0; i < num_trips; i++) {
+      if ((int32_t)(trip(i).start - live_last) > 0) { if (first < 0) first = i; waiting++; }
+    }
+    if (waiting > 0) {   // the next one that came. If many are waiting, only the newest three
+      const int i = waiting > 3 ? num_trips - 3 : first;
+      shown = trip(i);
+      live_last = shown.start;
+      live_replay = false;
+      live_at = ms;
+      return true;
+    }
+    if (!live_tool) return false;
+    for (int pass = 0; pass < 2; pass++) {   // the next one of the last half hour, round and round
+      for (int i = 0; i < num_trips; i++) {
+        const Route& t = trip(i);
+        if (ms - t.start > 1800000UL || t.len < 2) continue;
+        if (replaying && (int32_t)(t.start - replay_from) <= 0) continue;
+        shown = t;
+        replay_from = t.start;
+        replaying = live_replay = true;
+        live_at = ms;
+        return true;
+      }
+      replaying = false;
+    }
+#else
+    (void)ms;
+#endif
+    return false;
+  }
+  void liveStep(uint32_t ms) {
+    if (live_playing) {
+      bool done = ms - live_at >= 2 * tripLoop(shown);
+      if (live_replay && livePending()) done = true;   // what's happening now goes first
+      if (!done) return;
+      live_playing = false;
+      live_quiet = ms;
+    }
+    live_playing = pickTrip(ms);
+  }
+
+public:
+  // Live starts now: what came before isn't news
+  void liveReset(uint32_t ms) {
+    live_last = ms;
+    live_quiet = ms;
+    live_playing = replaying = false;
+  }
+  void setLiveTool(bool tool) { live_tool = tool; }
+  bool liveTool() const { return live_tool; }
+  bool livePending() const {
+#if MAP_OVERLAY
+    for (int i = 0; i < num_trips; i++) if ((int32_t)(trip(i).start - live_last) > 0) return true;
+#endif
+    return false;
+  }
+  uint32_t liveQuietFor(uint32_t ms) const { return live_playing ? 0 : ms - live_quiet; }
+  bool mapInstalled() const { return pack.numAreas() > 0; }
+
   // ---- idle show
 
   // 'clock' is empty if the time isn't known. 'has_unread': messages are waiting
@@ -2122,4 +2547,17 @@ public:
     return 50;
   }
   void leaveIdle() { idle_on = false; cam_ready = false; }
+  // Which part of the show, from now on. The radar on its own turns slower, to follow it
+  void setSaver(uint8_t s) {
+    saver = s < SAVER_COUNT ? s : SAVER_SHOW;
+    sweep_ms = saver == SAVER_SHOW ? 4000 : saver == SAVER_RADAR ? 14000 : saver == SAVER_NAMES ? 12000 : 7000;   // time to read them
+    beam_has = false;
+    live_playing = false;
+    scene_ms = 0;   // starts over at the next frame
+    scene_at = 0;
+  }
+  uint8_t getSaver() const { return saver; }
+  uint32_t packetCount() const { return packets; }
+  // The tour: on to the next one now
+  void nextInTour(uint32_t ms) { if (idle_on && saver == SAVER_TOUR) { scene_at = ms; scene_ms = 0; } }
 };

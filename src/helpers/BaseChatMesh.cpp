@@ -41,6 +41,17 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name, double lat, doubl
   return createAdvert(self_id, app_data, app_data_len);
 }
 
+bool BaseChatMesh::sendTracePath(const uint8_t* path, uint8_t path_len, uint32_t& tag, uint32_t& est_timeout) {
+  if (path_len == 0 || path_len > MAX_PATH_SIZE) return false;
+  getRNG()->random((uint8_t*)&tag, sizeof(tag));
+  mesh::Packet* pkt = createTrace(tag, 0, 0);
+  if (pkt == NULL) return false;
+  sendDirect(pkt, path, path_len);
+  uint32_t t = _radio->getEstAirtimeFor(pkt->payload_len + pkt->path_len + 2);
+  est_timeout = calcDirectTimeoutMillisFor(t, path_len);
+  return true;
+}
+
 void BaseChatMesh::sendAckTo(const ContactInfo& dest, const uint8_t* ack_hash, uint8_t ack_len) {
   if (dest.out_path_len == OUT_PATH_UNKNOWN) {
     mesh::Packet* ack = createAck(ack_hash, ack_len);
@@ -490,6 +501,7 @@ mesh::Packet* BaseChatMesh::composeMsgPacket(const ContactInfo& recipient, uint3
 int  BaseChatMesh::sendMessage(const ContactInfo& recipient, uint32_t timestamp, uint8_t attempt, const char* text, uint32_t& expected_ack, uint32_t& est_timeout) {
   mesh::Packet* pkt = composeMsgPacket(recipient, timestamp, attempt, text, expected_ack);
   if (pkt == NULL) return MSG_SEND_FAILED;
+  pkt->calculatePacketHash(last_text_hash);
 
   uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
 
@@ -552,6 +564,7 @@ bool BaseChatMesh::sendGroupMessage(uint32_t timestamp, mesh::GroupChannel& chan
 
   auto pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, temp, 5 + prefix_len + text_len);
   if (pkt) {
+    pkt->calculatePacketHash(last_text_hash);
     sendFloodScoped(channel, pkt);
     return true;
   }

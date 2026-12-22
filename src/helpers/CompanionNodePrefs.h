@@ -99,8 +99,17 @@ public:
 #endif
   uint8_t ui_double_tap = 1;
   uint8_t ui_triple_tap = 1;
+#if defined(UI_V2) && UI_V2
+  uint8_t ui_idle = 0;    // when idle: 0 = the screen turns off, 1 = and lights up for packets, 2 = a screensaver instead
+#else
   uint8_t ui_idle = 1;    // idle show: 0 = off, 1 = lights up for packets, 2 = instead of turning the screen off
+#endif
   uint8_t ui_miles = 0;   // distances on the map page: 0 = km, 1 = miles
+  uint8_t ui_hello = 0;   // the 2.0 tap tutorial was done
+  uint8_t ui_saver = 0;   // the screensaver: 0 = the show, 1 = radar, 2 = node tour, 3 = live (map), 4 = radar names,
+                          // 5 = radar clock, 6 = status, 7 = live (radar)
+  uint8_t ui_clock12 = 0; // 2:05pm instead of 14:05
+  uint8_t ui_tz_auto = 0; // the time zone from where we are (GPS), not tz_offset
 #endif
 
 private:
@@ -281,6 +290,10 @@ private:
     def("tpl_tap", _parent->ui_triple_tap);
     def("idle", _parent->ui_idle);
     def("miles", _parent->ui_miles);
+    def("hello", _parent->ui_hello);
+    def("saver", _parent->ui_saver);
+    def("clock12", _parent->ui_clock12);
+    def("tz_auto", _parent->ui_tz_auto);
     }
   public:
     UI_Prefs(NodePrefs* parent) : _parent(parent) {}
