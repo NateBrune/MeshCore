@@ -232,6 +232,46 @@ TEST(PrefsV2, BadTimeZonesAreReset) {
   }
 }
 
+// The unread LED: on unless turned off, kept, and an odd value from another firmware is "on"
+TEST(PrefsV2, UnreadLedDefaultsOnAndRoundTrips) {
+  NodePrefs p;
+  EXPECT_EQ(1, p.ui_unread_led);
+
+  NodePrefs saved;
+  saved.ui_unread_led = 0;
+  std::string text = save(saved);
+  EXPECT_NE(std::string::npos, text.find("unread_led:0")) << text;
+  NodePrefs loaded;
+  ASSERT_TRUE(load(loaded, text));
+  EXPECT_EQ(0, loaded.ui_unread_led);
+  EXPECT_EQ(text, save(loaded));
+
+  saved.ui_unread_led = 1;
+  NodePrefs again;
+  again.ui_unread_led = 0;
+  ASSERT_TRUE(load(again, save(saved)));
+  EXPECT_EQ(1, again.ui_unread_led);
+}
+
+TEST(PrefsV2, UnreadLedBadValuesAreOn) {
+  for (const char* bad : { "2", "255", "-1", "257" }) {
+    NodePrefs p;
+    p.ui_unread_led = 0;
+    std::string file = std::string("{ui:{unread_led:") + bad + ",miles:1}}";
+    ASSERT_TRUE(load(p, file)) << file;
+    EXPECT_EQ(1, p.ui_unread_led) << bad;
+    EXPECT_EQ(1, p.ui_miles) << bad;
+  }
+}
+
+// A file from before the unread LED (or from the stock UI, which doesn't save it): the default
+TEST(PrefsV2, UnreadLedMissingKeepsDefault) {
+  NodePrefs p;
+  ASSERT_TRUE(load(p, "{ui:{idle:2,saver:1,miles:1}}"));
+  EXPECT_EQ(1, p.ui_unread_led);
+  EXPECT_EQ(2, p.ui_idle);
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

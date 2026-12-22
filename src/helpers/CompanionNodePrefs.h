@@ -112,6 +112,9 @@ public:
                           // 5 = radar clock, 6 = status, 7 = live (radar)
   uint8_t ui_clock12 = 0; // 2:05pm instead of 14:05
   uint8_t ui_tz_auto = 0; // the time zone from where we are (GPS), not tz_offset
+  #if defined(UI_V2) && UI_V2
+  uint8_t ui_unread_led = 1; // 2.0: an LED flashes now and then for unread messages, while the screen is off
+  #endif
 #endif
 
 private:
@@ -299,11 +302,17 @@ private:
     def("saver", _parent->ui_saver);
     def("clock12", _parent->ui_clock12);
     def("tz_auto", _parent->ui_tz_auto);
+  #if defined(UI_V2) && UI_V2
+    def("unread_led", _parent->ui_unread_led);
+  #endif
     // a file from other firmware can hold values this one doesn't know
     if (_parent->ui_idle >= 3) _parent->ui_idle = UI_IDLE_DEFAULT;
     if (_parent->ui_saver >= UI_SAVER_COUNT) _parent->ui_saver = 0;
     if (_parent->ui_clock12 > 1) _parent->ui_clock12 = 0;
     if (_parent->ui_tz_auto > 1) _parent->ui_tz_auto = 0;
+  #if defined(UI_V2) && UI_V2
+    if (_parent->ui_unread_led > 1) _parent->ui_unread_led = 1;
+  #endif
     }
   public:
     UI_Prefs(NodePrefs* parent) : _parent(parent) {}

@@ -63,6 +63,20 @@
   #error "UI_V2 needs UI_MAP_PAGE"
 #endif
 
+// 2.0: the LED that flashes for unread messages while the screen is off. -D UI_UNREAD_LED=<pin>, or -1 for none.
+// Not where the stock status LED (PIN_STATUS_LED) already shows them
+#if UI_V2 && !defined(PIN_STATUS_LED)
+  #if defined(UI_UNREAD_LED)
+    #if UI_UNREAD_LED >= 0
+      #define UI_UNREAD_LED_PIN  UI_UNREAD_LED
+    #endif
+  #elif defined(LED_GREEN)
+    #define UI_UNREAD_LED_PIN  LED_GREEN     // RAK4631: the green one. The blue one is Bluetooth's
+  #elif defined(LED_BUILTIN)
+    #define UI_UNREAD_LED_PIN  LED_BUILTIN   // Heltec T114: its only one, also lit while sending
+  #endif
+#endif
+
 class SplashScreen : public UIScreen {
   UITask* _task;
   unsigned long dismiss_after;
@@ -1335,6 +1349,7 @@ public:
   enum Mode { MENU, PICK, SCOPE, SNIFF, FOX, RANGE, SPOT, SPOT_ASK, LINK, LIGHT, NEAR, TRACE, BATTERY, COMPASS };
   enum Item { T_SCOPE, T_SNIFF, T_NEAR, T_TRACE, T_FOX, T_RANGE, T_SPOT, T_LINK, T_BATTERY, T_LIGHT, T_SHOW, T_COMPASS,
               T_RADAR, T_TOUR, T_LIVE, T_NAMES, T_RCLOCK, T_STATUS, T_LIVER, G_RADIO, G_FIND, G_VIEWS, T_COUNT };
+  enum { MENU_ROOM = T_COUNT };   // the most entries a menu list (a group) may have: the size it is copied into
 
 private:
   UITask* _task;
@@ -1365,7 +1380,7 @@ private:
   bool _has_start = false;
 
   static const ui2::MenuItem* items() {
-    static ui2::MenuItem it[T_COUNT] = {
+    static ui2::MenuItem it[] = {
       { "Scope", ui2::I_SCOPE, "" }, { "Sniffer", ui2::I_SNIFF, "" }, { "Nearby", ui2::I_NEAR, "" },
       { "Trace", ui2::I_TRACE, "" }, { "Fox hunt", ui2::I_FOX, "" },
       { "Range test", ui2::I_RANGE, "" }, { "Spot", ui2::I_SPOT, "" }, { "Link", ui2::I_LINK, "" }, { "Battery", ui2::I_BATTERY, "" },
@@ -1374,15 +1389,22 @@ private:
       { "Radar names", ui2::I_SCOPE, "" }, { "Radar clock", ui2::I_SCOPE, "" }, { "Status", ui2::I_BATTERY, "" }, { "Live radar", ui2::I_TRACE, "" },
       { "Radio", ui2::I_LINK, "" }, { "Find", ui2::I_FOX, "" }, { "Views", ui2::I_SHOW, "" },
     };
+    static_assert(sizeof(it) / sizeof(it[0]) == T_COUNT, "a label for every Tools entry");   // else NULL ones
     return it;
   }
   // The menus: Tools, and in it Radio, Find and Views. Each tool in one place
   int _group = -1;   // -1: the top
   static const uint8_t* groupItems(int g, int& n) {
-    static const uint8_t top[] = { G_RADIO, G_FIND, G_VIEWS, T_BATTERY };
-    static const uint8_t radio[] = { T_NEAR, T_TRACE, T_SCOPE, T_SNIFF, T_LINK };
-    static const uint8_t find[] = { T_FOX, T_RANGE, T_SPOT, T_COMPASS };
-    static const uint8_t views[] = { T_STATUS, T_LIVE, T_LIVER, T_RADAR, T_RCLOCK, T_NAMES, T_SHOW, T_TOUR, T_LIGHT };
+    static constexpr uint8_t top[] = { G_RADIO, G_FIND, G_VIEWS, T_BATTERY };
+    static constexpr uint8_t radio[] = { T_NEAR, T_TRACE, T_SCOPE, T_SNIFF, T_LINK };
+    static constexpr uint8_t find[] = { T_FOX, T_RANGE, T_SPOT, T_COMPASS };
+    static constexpr uint8_t views[] = { T_STATUS, T_LIVE, T_LIVER, T_RADAR, T_RCLOCK, T_NAMES, T_SHOW, T_TOUR, T_LIGHT };
+    // each list fits the buffer render() copies it into, and names entries of items()
+    static_assert(sizeof(top) <= MENU_ROOM && sizeof(radio) <= MENU_ROOM && sizeof(find) <= MENU_ROOM
+                  && sizeof(views) <= MENU_ROOM, "a Tools group is longer than MENU_ROOM");
+    static_assert(ui2::entriesBelow(top, T_COUNT) && ui2::entriesBelow(radio, T_COUNT) && ui2::entriesBelow(find, T_COUNT)
+                  && ui2::entriesBelow(views, T_COUNT), "a Tools group names an entry that isn't one");
+    static_assert(sizeof(radio) + sizeof(find) + sizeof(views) + sizeof(top) - 3 == G_RADIO, "every tool in one place");
     switch (g) {
       case 0: n = sizeof(radio); return radio;
       case 1: n = sizeof(find); return find;
@@ -1590,8 +1612,8 @@ public:
         int n;
         const uint8_t* g = groupItems(_group, n);
         ui2::MenuItem* all = liveItems(ms);
-        ui2::MenuItem it[T_COUNT];   // room for any group
-        for (int i = 0; i < n && i < T_COUNT; i++) it[i] = all[g[i]];
+        ui2::MenuItem it[MENU_ROOM];   // room for any group: checked in groupItems()
+        for (int i = 0; i < n && i < MENU_ROOM; i++) it[i] = all[g[i]];
         ui2::drawMenu(_c, groupTitle(_group), it, n, _sel, _hl.value(ms));
         gliding = _hl.moving(ms);
         break;
@@ -1937,16 +1959,47 @@ public:
 #endif
 
 #if UI_V2
-// The few things worth changing on the device. Two taps: the next one, three taps: its next value
+// The few things worth changing on the device, in groups as the Tools are. Two taps: the next one,
+// three taps: open a group, or the next value of a setting
 class SettingsScreen : public UIScreen {
-  enum Item { S_IDLE, S_SAVER, S_OFF, S_UNITS, S_CLOCK, S_ZONE, S_COUNT };
+  enum Item { S_IDLE, S_SAVER, S_OFF, S_UNITS, S_CLOCK, S_ZONE, S_LED, G_DISPLAY, G_TIME, G_IDLE, S_COUNT };
+  enum { MENU_ROOM = S_COUNT };   // the most entries a menu list (a group) may have: the size it is copied into
   UITask* _task;
   MapCanvas _c;
   UIScreen* _back = NULL;
-  int _sel = 0;
+  ui2::GroupNav _nav;
   ui2::Glide _hl;
   unsigned long _touched = 0;
   static const uint16_t OFF_SECS[5];
+
+  // The menus: Settings, and in it Display, Time and Idle. Each setting in one place
+  static const uint8_t* groupItems(int g, int& n) {
+    static constexpr uint8_t top[] = { G_DISPLAY, G_TIME, G_IDLE };
+#ifdef UI_UNREAD_LED_PIN
+    static constexpr uint8_t g_display[] = { S_OFF, S_UNITS, S_LED };
+#else
+    static constexpr uint8_t g_display[] = { S_OFF, S_UNITS };   // no LED to flash
+#endif
+    static constexpr uint8_t g_time[] = { S_CLOCK, S_ZONE };
+    static constexpr uint8_t g_idle[] = { S_IDLE, S_SAVER };
+    // each list fits the buffer render() copies it into, and names entries of render()'s list
+    static_assert(sizeof(top) <= MENU_ROOM && sizeof(g_display) <= MENU_ROOM && sizeof(g_time) <= MENU_ROOM
+                  && sizeof(g_idle) <= MENU_ROOM, "a Settings group is longer than MENU_ROOM");
+    static_assert(ui2::entriesBelow(top, S_COUNT) && ui2::entriesBelow(g_display, S_COUNT) && ui2::entriesBelow(g_time, S_COUNT)
+                  && ui2::entriesBelow(g_idle, S_COUNT), "a Settings group names an entry that isn't one");
+#ifdef UI_UNREAD_LED_PIN
+    static_assert(sizeof(g_display) + sizeof(g_time) + sizeof(g_idle) == G_DISPLAY, "every setting in one place");
+#else
+    static_assert(sizeof(g_display) + sizeof(g_time) + sizeof(g_idle) == G_DISPLAY - 1, "every setting in one place");
+#endif
+    switch (g) {
+      case 0: n = sizeof(g_display); return g_display;
+      case 1: n = sizeof(g_time); return g_time;
+      case 2: n = sizeof(g_idle); return g_idle;
+      default: n = sizeof(top); return top;
+    }
+  }
+  static const char* groupTitle(int g) { return g == 0 ? "Display" : g == 1 ? "Time" : g == 2 ? "Idle" : "Settings"; }
 
   void change(int item) {
     NodePrefs* p = _task->getNodePrefs();
@@ -1974,15 +2027,20 @@ class SettingsScreen : public UIScreen {
         break;
       }
       case S_UNITS: p->ui_miles = !p->ui_miles; break;
+      case S_LED: p->ui_unread_led = !p->ui_unread_led; break;
     }
     _task->applySettings();
+  }
+  void leave() {
+    _task->motion(ui2::M_POP);
+    _task->showScreen(_back ? _back : _task->homeScreen());
   }
 
 public:
   SettingsScreen(UITask* task) : _task(task) { }
   void open(UIScreen* back) {
     if (back != this) _back = back;
-    _sel = 0;
+    _nav.reset();
     _hl.jump(0);
     _touched = millis();
     _task->motion(ui2::M_PUSH);
@@ -1993,25 +2051,40 @@ public:
     static const char* const savers[MapView::SAVER_COUNT] = { "Show", "Radar", "Node tour", "Live map", "Names", "Clock", "Status", "Live radar" };
     const uint32_t ms = millis();
     NodePrefs* p = _task->getNodePrefs();
-    ui2::MenuItem it[S_COUNT] = {
+    ui2::MenuItem all[] = {
       { "When idle", ui2::I_LIGHT, "" }, { "Saver", ui2::I_SHOW, "" }, { "Screen off", ui2::I_SCOPE, "" }, { "Distances", ui2::I_RANGE, "" },
-      { "Clock", ui2::I_SHOW, "" }, { "Time zone", ui2::I_SPOT, "" },
+      { "Clock", ui2::I_SHOW, "" }, { "Time zone", ui2::I_SPOT, "" }, { "Unread LED", ui2::I_ADVERT, "" },
+      { "Display", ui2::I_LIGHT, "" }, { "Time", ui2::I_SPOT, "" }, { "Idle", ui2::I_SHOW, "" },
     };
-    snprintf(it[S_CLOCK].detail, 16, "%s", p->ui_clock12 ? "12h" : "24h");
-    {
-      const float z = p->ui_tz_auto ? _task->autoZone() : p->tz_offset;
-      char zt[10];
-      if (z == (int)z) snprintf(zt, sizeof(zt), "%+d", (int)z); else snprintf(zt, sizeof(zt), "%+.1f", z);
-      snprintf(it[S_ZONE].detail, 16, p->ui_tz_auto ? "auto %s" : "UTC%s", zt);
+    static_assert(sizeof(all) / sizeof(all[0]) == S_COUNT, "a label for every Settings entry");   // else NULL ones
+    int n;
+    const uint8_t* g = groupItems(_nav.group, n);
+    for (int i = 0; i < n; i++) {   // the values, of those shown
+      char* d = all[g[i]].detail;
+      switch (g[i]) {
+        case S_CLOCK: snprintf(d, 16, "%s", p->ui_clock12 ? "12h" : "24h"); break;
+        case S_ZONE: {
+          const float z = p->ui_tz_auto ? _task->autoZone() : p->tz_offset;
+          char zt[10];
+          if (z == (int)z) snprintf(zt, sizeof(zt), "%+d", (int)z); else snprintf(zt, sizeof(zt), "%+.1f", z);
+          snprintf(d, 16, p->ui_tz_auto ? "auto %s" : "UTC%s", zt);
+          break;
+        }
+        case S_IDLE: snprintf(d, 16, "%s", idle[p->ui_idle % 3]); break;
+        case S_SAVER: snprintf(d, 16, "%s", savers[p->ui_saver % MapView::SAVER_COUNT]); break;
+        case S_OFF:
+          if (p->ui_auto_off_delay == 0) snprintf(d, 16, "never");
+          else if (p->ui_auto_off_delay < 60) snprintf(d, 16, "%lus", (unsigned long)p->ui_auto_off_delay);
+          else snprintf(d, 16, "%lum", (unsigned long)p->ui_auto_off_delay / 60);
+          break;
+        case S_UNITS: snprintf(d, 16, "%s", p->ui_miles ? "miles" : "km"); break;
+        case S_LED: snprintf(d, 16, "%s", p->ui_unread_led ? "on" : "off"); break;
+      }
     }
-    snprintf(it[S_IDLE].detail, 16, "%s", idle[p->ui_idle % 3]);
-    snprintf(it[S_SAVER].detail, 16, "%s", savers[p->ui_saver % MapView::SAVER_COUNT]);
-    if (p->ui_auto_off_delay == 0) snprintf(it[S_OFF].detail, 16, "never");
-    else if (p->ui_auto_off_delay < 60) snprintf(it[S_OFF].detail, 16, "%lus", (unsigned long)p->ui_auto_off_delay);
-    else snprintf(it[S_OFF].detail, 16, "%lum", (unsigned long)p->ui_auto_off_delay / 60);
-    snprintf(it[S_UNITS].detail, 16, "%s", p->ui_miles ? "miles" : "km");
-    ui2::drawMenu(_c, "Settings", it, S_COUNT, _sel, _hl.value(ms));
-    if (_sel < S_COUNT) {   // what three taps do here
+    ui2::MenuItem it[MENU_ROOM];   // room for any group: checked in groupItems()
+    for (int i = 0; i < n && i < MENU_ROOM; i++) it[i] = all[g[i]];
+    ui2::drawMenu(_c, groupTitle(_nav.group), it, n, _nav.sel, _hl.value(ms));
+    if (!_nav.onBack(n) && g[_nav.sel] < G_DISPLAY) {   // what three taps do on a setting
       _c.rect(0, 54, 128, 10, MapCanvas::CLEAR);
       ui2::hintBar(_c, "next", "change");
     }
@@ -2020,21 +2093,34 @@ public:
   }
 
   void poll() override {
-    if (millis() - _touched > 30000) { _task->motion(ui2::M_POP); _task->showScreen(_back ? _back : _task->homeScreen()); }
+    if (millis() - _touched > 30000) leave();
   }
 
   bool handleInput(char c) override {
     _touched = millis();
     const uint32_t ms = millis();
     const bool next = c == KEY_NEXT || c == KEY_RIGHT, back = c == KEY_PREV || c == KEY_LEFT, act = c == KEY_ENTER;
+    int n;
+    const uint8_t* g = groupItems(_nav.group, n);
     if (next) {
-      _sel = (_sel + 1) % (S_COUNT + 1);
-      _hl.run(_hl.value(ms), _sel, ms, _sel == 0 ? 320 : 200);
-    } else if (back || (act && _sel == S_COUNT)) {
+      _nav.next(n);
+      _hl.run(_hl.value(ms), _nav.sel, ms, _nav.sel == 0 ? 320 : 200);
+    } else if ((back || (act && _nav.onBack(n))) && _nav.group >= 0) {   // up to Settings, on the group we were in
+      int tn;
+      const uint8_t* top = groupItems(-1, tn);
+      _nav.up(top, tn, G_DISPLAY + _nav.group);
+      _hl.jump(_nav.sel);
       _task->motion(ui2::M_POP);
-      _task->showScreen(_back ? _back : _task->homeScreen());
+    } else if (back || (act && _nav.onBack(n))) {
+      leave();
     } else if (act) {
-      change(_sel);
+      if (g[_nav.sel] >= G_DISPLAY) {
+        _nav.enter(g[_nav.sel] - G_DISPLAY);
+        _hl.jump(0);
+        _task->motion(ui2::M_PUSH);
+      } else {
+        change(g[_nav.sel]);
+      }
     }
     _task->redraw();
     return true;
@@ -2547,6 +2633,27 @@ void UITask::applySettings() {
   the_mesh->savePrefs();
 }
 
+void UITask::unreadLed() {
+#ifdef UI_UNREAD_LED_PIN
+  const bool want = _node_prefs->ui_unread_led && (_display == NULL || !_display->isOn()) && _inbox->unread() > 0;
+  const int led = _unread_blink.tick(millis(), want);
+  if (led != ui2::UnreadBlink::NOTHING) digitalWrite(UI_UNREAD_LED_PIN, led == ui2::UnreadBlink::ON ? LED_STATE_ON : !LED_STATE_ON);
+#endif
+}
+
+void UITask::checkBattery() {
+  const unsigned long ms = millis();
+  if (ms - _batt_checked < 10000) return;
+  _batt_checked = ms;
+  const ui2::Battery& b = ((ToolsScreen *) tools_screen)->battery();
+  const int level = _low_batt.update(b.n, b.n > 0 ? ui2::lipoPercent(b.at(0)) : -1, b.n > 1 ? ui2::lipoPercent(b.at(1)) : -1, b.ext);
+  if (level == 0 || _display == NULL) return;
+  const bool was_off = !_display->isOn();
+  checkDisplayOn(0);   // lit for a few seconds, then as before
+  if (was_off && _node_prefs->ui_auto_off_delay > 6) _auto_off = ms + 6000;
+  showAlert(level == ui2::LowBattery::CRITICAL ? "Battery low 5%" : "Battery 15%", 5000);
+}
+
 // A screensaver, until a tap
 void UITask::startSaver(uint8_t saver) {
   map_view->setSaver(saver);
@@ -2935,14 +3042,20 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   tools_screen = new ToolsScreen(this);
   hello_screen = new HelloScreen(this);
   settings_screen = new SettingsScreen(this);
-  map_view->setSaver(_node_prefs->ui_saver);
   msg_preview = v2_screen;
+#ifdef UI_UNREAD_LED_PIN
+  pinMode(UI_UNREAD_LED_PIN, OUTPUT);
+  digitalWrite(UI_UNREAD_LED_PIN, !LED_STATE_ON);
+#endif
 #else
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
 #endif
 #if UI_MAP_PAGE
   map_view = new MapView();
   map_view->openMap((const uint8_t *) MAP_FLASH_ADDR, MAP_FLASH_SIZE);
+#if UI_V2
+  map_view->setSaver(_node_prefs->ui_saver);   // now that there's a map_view
+#endif
   idle = new IdleScreen(this);
   before_idle = home;
 #endif
@@ -3359,6 +3472,8 @@ void UITask::loop() {
   ((Ui2Screen *) v2_screen)->tick();
   ((ToolsScreen *) tools_screen)->tick();
   if (_inbox->expire(millis())) { _next_refresh = 0; _inbox->changes++; }
+  unreadLed();
+  checkBattery();
 #ifdef UI2_FS
   if (_inbox->changes != _saved_changes && millis() - _inbox_saved >= UI2_INBOX_SAVE_MILLIS) saveInbox();
 #endif
