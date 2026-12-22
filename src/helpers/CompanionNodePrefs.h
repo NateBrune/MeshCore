@@ -100,10 +100,12 @@ public:
   uint8_t ui_double_tap = 1;
   uint8_t ui_triple_tap = 1;
 #if defined(UI_V2) && UI_V2
-  uint8_t ui_idle = 0;    // when idle: 0 = the screen turns off, 1 = and lights up for packets, 2 = a screensaver instead
+  #define UI_IDLE_DEFAULT 0   // when idle: 0 = the screen turns off, 1 = and lights up for packets, 2 = a screensaver instead
 #else
-  uint8_t ui_idle = 1;    // idle show: 0 = off, 1 = lights up for packets, 2 = instead of turning the screen off
+  #define UI_IDLE_DEFAULT 1   // idle show: 0 = off, 1 = lights up for packets, 2 = instead of turning the screen off
 #endif
+  #define UI_SAVER_COUNT 8    // = MapView::SAVER_COUNT (helpers/ui/companion-new/MapView.h), checked in test_prefs_v2
+  uint8_t ui_idle = UI_IDLE_DEFAULT;
   uint8_t ui_miles = 0;   // distances on the map page: 0 = km, 1 = miles
   uint8_t ui_hello = 0;   // the 2.0 tap tutorial was done
   uint8_t ui_saver = 0;   // the screensaver: 0 = the show, 1 = radar, 2 = node tour, 3 = live (map), 4 = radar names,
@@ -247,6 +249,9 @@ private:
       def("tel_loc", _parent->telemetry_mode_loc);
       def("tel_env", _parent->telemetry_mode_env);
       def("tz_offset", _parent->tz_offset);
+      uint32_t tz_bits;  // NaN or inf by the bits: under -ffast-math a compare may not catch a NaN
+      memcpy(&tz_bits, &_parent->tz_offset, sizeof(tz_bits));
+      if ((tz_bits & 0x7F800000) == 0x7F800000 || _parent->tz_offset < -12 || _parent->tz_offset > 14) _parent->tz_offset = 0;
       def("adc_mult", _parent->adc_multiplier);
     }
   public:
@@ -294,6 +299,11 @@ private:
     def("saver", _parent->ui_saver);
     def("clock12", _parent->ui_clock12);
     def("tz_auto", _parent->ui_tz_auto);
+    // a file from other firmware can hold values this one doesn't know
+    if (_parent->ui_idle >= 3) _parent->ui_idle = UI_IDLE_DEFAULT;
+    if (_parent->ui_saver >= UI_SAVER_COUNT) _parent->ui_saver = 0;
+    if (_parent->ui_clock12 > 1) _parent->ui_clock12 = 0;
+    if (_parent->ui_tz_auto > 1) _parent->ui_tz_auto = 0;
     }
   public:
     UI_Prefs(NodePrefs* parent) : _parent(parent) {}
