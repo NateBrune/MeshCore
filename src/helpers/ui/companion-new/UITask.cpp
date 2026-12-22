@@ -2647,6 +2647,9 @@ void UITask::openSettings(UIScreen* back) {
 // After a setting changed: kept, and in use from now on
 void UITask::applySettings() {
   map_view->setSaver(_node_prefs->ui_saver);
+#if UI_V2
+  map_view->setLiveFilter(_node_prefs->ui_live);   // the Live tool too, not only from the next packet
+#endif
   _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
   the_mesh->savePrefs();
 }
@@ -3073,6 +3076,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   map_view->openMap((const uint8_t *) MAP_FLASH_ADDR, MAP_FLASH_SIZE);
 #if UI_V2
   map_view->setSaver(_node_prefs->ui_saver);   // now that there's a map_view
+  map_view->setLiveFilter(_node_prefs->ui_live);
 #endif
   idle = new IdleScreen(this);
   before_idle = home;
