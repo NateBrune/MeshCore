@@ -1,29 +1,30 @@
 # Hardening findings: Companion 2.0 UI
 
 These bugs were found by the hardening tests in `test/test_map_view/test_map_view.cpp` (suite `Hardening`) and
-`test/test_ui2/test_ui2.cpp` (suites `Ui2Hardening` and `Ui2Time`). Each one has a test that is turned off with the
-`DISABLED_` prefix, so the suite stays green. To see them fail, run the test binary with
-`--gtest_also_run_disabled_tests`. Line numbers refer to commit e935ea97.
+`test/test_ui2/test_ui2.cpp` (suites `Ui2Hardening` and `Ui2Time`). Line numbers refer to commit e935ea97.
+
+**Status: all nine are fixed** (merges 37b79e91 for 1-4 and aba54923 for 5-9). Their tests are turned on and pass,
+so they guard against the bugs coming back. The write-ups below describe the bugs as found.
 
 The 12-hour clock on SAVER_CLOCK ("2:05pm" drawn as "2:" and "5p", MapView.h:1675) was already known and is left out.
 
 | # | Test | Where | Severity |
 |---|------|-------|----------|
-| 1 | `Hardening.DISABLED_ShowSurvivesNodesGoingAwayDuringTheFarthestNode` | MapView.h:1703 | Medium: out-of-bounds read |
-| 2 | `Hardening.DISABLED_FarNodesFitOnEveryView` | MapView.h:1497-1499, 1485-1486 | Low: text off the screen |
-| 3 | `Hardening.DISABLED_LiveResetAfter25DaysIgnoresOldPackets` | MapView.h:2502-2513, 2460 | Low |
-| 4 | `Hardening.DISABLED_DistancesStayBelowHalfTheEarth` | MapView.h:191-195 | Low |
-| 5 | `Ui2Hardening.DISABLED_VectorToAcrossTheDateLine` | Ui2.h:632-637 | Low (wrong distance and direction) |
-| 6 | `Ui2Hardening.DISABLED_ChargeLengthAfterTheRtcIsSet` | RfTools.h:463, 472 | Low |
-| 7 | `Ui2Hardening.DISABLED_BatteryGraphLabelsFit` | RfTools.h:580-581 | Low: text off the screen in normal use |
-| 8 | `Ui2Hardening.DISABLED_NamesAtTheLeftEdgeStayWhole` | MapCanvas.h:147-150, Ui2.h:581, Ui2.h:680 | Cosmetic |
-| 9 | `Ui2Time.DISABLED_ZoneOfMoscowAndMinsk` | Ui2.h:523-528 | Low (clock an hour off in winter) |
+| 1 | `Hardening.ShowSurvivesNodesGoingAwayDuringTheFarthestNode` | MapView.h:1703 | Medium: out-of-bounds read |
+| 2 | `Hardening.FarNodesFitOnEveryView` | MapView.h:1497-1499, 1485-1486 | Low: text off the screen |
+| 3 | `Hardening.LiveResetAfter25DaysIgnoresOldPackets` | MapView.h:2502-2513, 2460 | Low |
+| 4 | `Hardening.DistancesStayBelowHalfTheEarth` | MapView.h:191-195 | Low |
+| 5 | `Ui2Hardening.VectorToAcrossTheDateLine` | Ui2.h:632-637 | Low (wrong distance and direction) |
+| 6 | `Ui2Hardening.ChargeLengthAfterTheRtcIsSet` | RfTools.h:463, 472 | Low |
+| 7 | `Ui2Hardening.BatteryGraphLabelsFit` | RfTools.h:580-581 | Low: text off the screen in normal use |
+| 8 | `Ui2Hardening.NamesAtTheLeftEdgeStayWhole` | MapCanvas.h:147-150, Ui2.h:581, Ui2.h:680 | Cosmetic |
+| 9 | `Ui2Time.ZoneOfMoscowAndMinsk` | Ui2.h:523-528 | Low (clock an hour off in winter) |
 
 ---
 
 ## 1. The "farthest node" scene reads `nodes[-1]` when the nodes go away
 
-**Test:** `Hardening.DISABLED_ShowSurvivesNodesGoingAwayDuringTheFarthestNode` (test_map_view.cpp:1567)
+**Test:** `Hardening.ShowSurvivesNodesGoingAwayDuringTheFarthestNode` (test_map_view.cpp:1567)
 
 **What happens:** UBSan stops the test:
 ```
@@ -41,7 +42,7 @@ there are no nodes: `if (num_nodes == 0) { scene_ms = 0; break; }` at the top of
 
 ## 2. Distances of 1000 km and more run off the screen (radar details and the farthest-node fact)
 
-**Test:** `Hardening.DISABLED_FarNodesFitOnEveryView` (test_map_view.cpp:1548). Node cases 4 and 6 of `placeNodes()`:
+**Test:** `Hardening.FarNodesFitOnEveryView` (test_map_view.cpp:1548). Node cases 4 and 6 of `placeNodes()`:
 the far side of the world, the poles, the date line, one node 1000 km north, and nodes anywhere on earth.
 
 **What happens:** 4300 texts are drawn off the screen, for example:
@@ -66,7 +67,7 @@ fall back to the short form, or drop the unit when the number is wider than the 
 
 ## 3. Live: after about 25 days without packets, old packets come back as news
 
-**Test:** `Hardening.DISABLED_LiveResetAfter25DaysIgnoresOldPackets` (test_map_view.cpp:1532)
+**Test:** `Hardening.LiveResetAfter25DaysIgnoresOldPackets` (test_map_view.cpp:1532)
 
 **What happens:** A packet arrives at ms=1000, and `liveReset(1000 + 25 days)` runs when the idle screen starts.
 `livePending()` then returns `true` ("25 days later", and again "40 days later"). The Live screensaver would play that
@@ -83,7 +84,7 @@ skip trips whose `ms - start` is greater than a few minutes.
 
 ## 4. Distances to far nodes are up to 10% longer than half the earth
 
-**Test:** `Hardening.DISABLED_DistancesStayBelowHalfTheEarth` (test_map_view.cpp:1556)
+**Test:** `Hardening.DistancesStayBelowHalfTheEarth` (test_map_view.cpp:1556)
 
 **What happens:** From 40 N, 75 W, the antipode (40 S, 105 E) comes out at `dist = 21927498` m. No distance on earth can
 be more than about 20015 km.
@@ -96,7 +97,7 @@ form for short distances, where speed matters. At the least, clamp the result to
 
 ## 5. ui2::vectorTo() goes the long way round across the date line
 
-**Test:** `Ui2Hardening.DISABLED_VectorToAcrossTheDateLine` (test_ui2.cpp:1549)
+**Test:** `Ui2Hardening.VectorToAcrossTheDateLine` (test_ui2.cpp:1549)
 
 **What happens:** From (0, 179.99) to (0, -179.99) the result is `km = 40073` and `deg = -90` (west). The right answer
 is about 2.2 km to the east. The same happens in the other direction.
@@ -109,7 +110,7 @@ it with `wrapLon()`. `ui2::vectorTo()` is used for positions in messages (`where
 
 ## 6. The length of a charge jumps by years when the RTC gets set
 
-**Test:** `Ui2Hardening.DISABLED_ChargeLengthAfterTheRtcIsSet` (test_ui2.cpp:1564)
+**Test:** `Ui2Hardening.ChargeLengthAfterTheRtcIsSet` (test_ui2.cpp:1564)
 
 **What happens:** The device charges on USB for an hour. It starts with no time (secs counting from 0), and halfway
 through the RTC is set to 1700000000. Afterwards `charges[0].minutes` is 21810, when it should be about 60. The Charges
@@ -125,7 +126,7 @@ ticks) and shift `start` by the same amount.
 
 ## 7. The mV change beside the half-hour battery graph runs off the screen
 
-**Test:** `Ui2Hardening.DISABLED_BatteryGraphLabelsFit` (test_ui2.cpp:1580)
+**Test:** `Ui2Hardening.BatteryGraphLabelsFit` (test_ui2.cpp:1580)
 
 **What happens:** After an hour of ordinary drain (36 mV), page 1 ("Last 30 min") draws:
 ```
@@ -141,7 +142,7 @@ already give the scale), or start the graph's labels further left when they need
 
 ## 8. Names at the left edge lose their first column
 
-**Test:** `Ui2Hardening.DISABLED_NamesAtTheLeftEdgeStayWhole` (test_ui2.cpp:1596)
+**Test:** `Ui2Hardening.NamesAtTheLeftEdgeStayWhole` (test_ui2.cpp:1596)
 
 **What happens:**
 ```
@@ -162,7 +163,7 @@ draw at `MapCanvas::leftPad(font_small, name)`.
 
 ## 9. Moscow and Minsk get UTC+2 in winter
 
-**Test:** `Ui2Time.DISABLED_ZoneOfMoscowAndMinsk` (test_ui2.cpp:1611)
+**Test:** `Ui2Time.ZoneOfMoscowAndMinsk` (test_ui2.cpp:1611)
 
 **What happens:** `autoZone(55.75, 37.62, winter) = 2` for Moscow, and the same for Minsk. Both are UTC+3 all year,
 without summer time. In summer the result happens to be right (3).
