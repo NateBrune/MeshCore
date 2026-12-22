@@ -1139,6 +1139,27 @@ TEST(MapView, RadarBeamStopsOnEachNode) {
   m.leaveIdle();
 }
 
+// The clocks, with 24 and 12 hours: all of it shows, and nothing runs off the screen
+TEST(MapView, ClocksWithTwelveHours) {
+  MapView m;
+  m.setPosition(true, 40, -75, 0);
+  for (int i = 0; i < 5; i++) add(m, i + 1, 100, "N", 40.01f + i * 0.01f, -75.0f + i * 0.01f);
+  const char* const clocks[] = { "14:37", "2:37pm", "12:59am", "00:00", "11:11am" };
+  for (const char* clk : clocks) {
+    m.setSaver(MapView::SAVER_CLOCK);
+    for (int f = 0; f < 30; f++) m.renderIdle(1000 + f * 100, 1000, clk, "Wed 31 Dec", f > 15);
+    int lit = 0;   // the minutes: the right part of the clock isn't empty
+    for (int x = 100; x < 128; x++) for (int y = 10; y < 27; y++) lit += m.canvas().get(x, y);
+    EXPECT_GT(lit, 20) << clk;
+    m.leaveIdle();
+  }
+  char hh[4], mm[4], ap[4];
+  MapView::splitClock("2:37pm", hh, mm, ap);
+  EXPECT_STREQ(hh, "2"); EXPECT_STREQ(mm, "37"); EXPECT_STREQ(ap, "pm");
+  MapView::splitClock("14:05", hh, mm, ap);
+  EXPECT_STREQ(hh, "14"); EXPECT_STREQ(mm, "05"); EXPECT_STREQ(ap, "");
+}
+
 // Every text drawn while the tests ran stays on the screen, unless clipped on purpose
 static int clipped = 0;
 static void onClip(const char* s, int x, int y) {

@@ -1160,6 +1160,21 @@ private:
     }
     drawMe(ms);
   }
+public:
+  // "14:05" or "2:05pm" into hours, minutes and am or pm (empty for 24 hours)
+  static void splitClock(const char* clock, char* hh, char* mm, char* ap) {
+    int i = 0, k = 0;
+    while (clock[i] && clock[i] != ':' && k < 3) hh[k++] = clock[i++];
+    hh[k] = 0;
+    if (clock[i] == ':') i++;
+    k = 0;
+    while (clock[i] >= '0' && clock[i] <= '9' && k < 3) mm[k++] = clock[i++];
+    mm[k] = 0;
+    k = 0;
+    while (clock[i] && k < 3) ap[k++] = clock[i++];
+    ap[k] = 0;
+  }
+private:
   // A distance in few letters: 800m, 1.2k, 12k, 500ft, 1.2mi
   void shortDistance(char* s, size_t size, float m) const {
     if (miles) {
@@ -1671,15 +1686,22 @@ private:
         setRadarBox(0, 0, 63, 63, overviewRange(), ms);
         drawRadar(ms, now);
         drawPackets(ms);
-        if (clock[0]) {   // the digits of the distances, and a colon of two dots
-          char hh[4] = { clock[0], clock[1], 0 }, mm[4] = { clock[3], clock[4], 0 };
-          const int w1 = MapCanvas::textWidth(font_num, hh), w = w1 + 5 + MapCanvas::textWidth(font_num, mm);
-          const int x = 97 - w / 2;
+        if (clock[0]) {   // the digits of the distances, a colon of two dots, and am or pm after them
+          char hh[4], mm[4], ap[4];
+          splitClock(clock, hh, mm, ap);
+          const int w1 = MapCanvas::textWidth(font_num, hh), w2 = w1 + 5 + MapCanvas::textWidth(font_num, mm);
+          const int wa = ap[0] ? 2 + MapCanvas::textWidth(font_small, ap) : 0;
+          const bool beside = w2 + wa <= 62;   // else with the date
+          const int x = 97 - (w2 + (beside ? wa : 0)) / 2;
           cv.text(font_num, x, 26, hh);
           cv.rect(x + w1 + 1, 15, 2, 2);
           cv.rect(x + w1 + 1, 22, 2, 2);
           cv.text(font_num, x + w1 + 5, 26, mm);
-          cv.textCentered(font_small, 97, 37, date);
+          if (beside && ap[0]) cv.text(font_small, x + w2 + 2, 26, ap);
+          char d[24];
+          snprintf(d, sizeof(d), beside || !ap[0] ? "%s" : "%s %s", beside || !ap[0] ? date : ap, date);
+          fitText(font_small, d, 62);
+          cv.textCentered(font_small, 97, 37, d);
         }
         int recent = 0;
         for (int i = 0; i < num_nodes; i++) recent += nodes[i].heard && now - nodes[i].heard < 3600;
@@ -1716,12 +1738,17 @@ private:
         break;
       }
       case S_CLOCK: {
-        int w = MapCanvas::textWidth(font_big, clock), x = 64 - w / 2;
-        for (const char* p = clock; *p; p++) {
+        char hh[4], mm[4], ap[4], digits[8];
+        splitClock(clock, hh, mm, ap);
+        snprintf(digits, sizeof(digits), "%s:%s", hh, mm);
+        const int wa = ap[0] ? 3 + MapCanvas::textWidth(font_bold, ap) : 0;
+        int w = MapCanvas::textWidth(font_big, digits), x = 64 - (w + wa) / 2;
+        for (const char* p = digits; *p; p++) {
           char s[2] = { *p, 0 };
           if (*p != ':' || (ms / 500) % 2 == 0) cv.text(font_big, x, 36, s);
           x += MapCanvas::textWidth(font_big, s);
         }
+        if (ap[0]) cv.text(font_bold, x + 3, 36, ap);
         cv.textCentered(font_bold, 64, 52, date);
         int sec = now % 60;
         for (int i = 0; i < 60; i++) {   // a line of dots that fills up every minute
