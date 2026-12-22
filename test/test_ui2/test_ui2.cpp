@@ -1637,6 +1637,149 @@ TEST(Ui2Time, ZoneOfMoscowAndMinsk) {
   }
 }
 
+// ---- the status screen's second page: uptime, how busy the channel is, our airtime
+
+// At boot there's no history: nothing made up, and "-" until there are 10 s to go by
+TEST(Ui2Air, AtBoot) {
+  AirLog a;
+  EXPECT_EQ(a.busy(), -1);
+  EXPECT_EQ(a.txHour(), 0u);
+  EXPECT_EQ(a.upSecs(), 0u);
+  a.tick(3500, 0, 0);   // the first sample, 3.5 s after boot
+  EXPECT_EQ(a.upSecs(), 3u);
+  EXPECT_EQ(a.busy(), -1);
+  a.tick(3900, 100, 0);   // under a second: not taken yet
+  EXPECT_EQ(a.part_ms, 0u);
+  a.tick(9000, 500, 0);
+  EXPECT_EQ(a.busy(), -1);   // 5.5 s
+  a.tick(13500, 1000, 0);
+  EXPECT_EQ(a.busy(), 100);   // 1 s in 10 s: 10.0 %
+  EXPECT_EQ(a.upSecs(), 13u);
+  EXPECT_EQ(a.n, 0);
+}
+
+// Idle, busy and fuller than full; the hour of transmit time adds up and forgets what's older
+TEST(Ui2Air, IdleBusyAndOurs) {
+  AirLog idle;
+  uint32_t ms = 0, rx = 0, tx = 0;
+  idle.tick(ms, 0, 0);
+  for (int t = 0; t < 900; t++) idle.tick(ms += 1000, 0, 0);
+  EXPECT_EQ(idle.busy(), 0);
+  EXPECT_EQ(idle.txHour(), 0u);
+  EXPECT_EQ(idle.n, 15);
+
+  AirLog busy;
+  ms = 0;
+  busy.tick(ms, rx, tx);
+  for (int t = 0; t < 1200; t++) { rx += 500; busy.tick(ms += 1000, rx, tx); }   // half of every second
+  EXPECT_EQ(busy.busy(), 500);
+  for (int t = 0; t < 1200; t++) { rx += 900; tx += 400; busy.tick(ms += 1000, rx, tx); }   // more than the time there is
+  EXPECT_EQ(busy.busy(), 1000);
+  for (int i = 0; i < busy.n; i++) { EXPECT_LE(busy.rx[i], 60000); EXPECT_LE(busy.tx[i], 60000); }
+
+  AirLog ours;   // 1 s each minute for an hour and a half: the last hour holds 60 of them, give or take the one going on
+  ms = 0; tx = 0;
+  ours.tick(ms, 0, tx);
+  for (int t = 1; t <= 90 * 60; t++) { if (t % 60 == 30) tx += 1000; ours.tick(ms += 1000, 0, tx); }
+  EXPECT_GE(ours.txHour(), 59000u);
+  EXPECT_LE(ours.txHour(), 60000u);
+  EXPECT_EQ(ours.n, AirLog::MINUTES);
+}
+
+// millis() and the mesh's running totals wrap: uptime goes on past 49 days, nothing jumps
+TEST(Ui2Air, AcrossTheWrap) {
+  AirLog a;
+  uint32_t ms = 0xFFFFFFFFu - 300000, rx = 0xFFFFFFFFu - 20000, tx = 0xFFFFFFFFu - 500;
+  a.tick(ms, rx, tx);
+  for (int t = 0; t < 900; t++) { ms += 1000; rx += 100; tx += 10; a.tick(ms, rx, tx); }
+  EXPECT_LT(ms, 1000000u);   // it did wrap
+  EXPECT_EQ(a.busy(), 110);
+  EXPECT_NEAR((double)a.txHour(), 9000, 10);
+  EXPECT_EQ(a.upSecs(), (0xFFFFFFFFu - 300000) / 1000 + 900);
+  AirLog up;   // a sample a minute for 60 days
+  ms = 0;
+  up.tick(0, 0, 0);
+  for (int m = 0; m < 60 * 24 * 60; m++) up.tick(ms += 60000, 0, 0);
+  EXPECT_EQ(up.upSecs(), 60u * 86400);
+  char b[16];
+  uptimeText(b, sizeof(b), up.upSecs());
+  EXPECT_STREQ(b, "60d 0h");
+  AirLog gap;   // the loop stalled for two hours: no hang, and the hour is all quiet
+  gap.tick(0, 0, 0);
+  gap.tick(1000, 50000, 0);
+  gap.tick(1000 + 7200000, 50000, 0);
+  EXPECT_EQ(gap.n, AirLog::MINUTES);
+  EXPECT_LT(gap.busy(), 20);
+}
+
+TEST(Ui2Air, Texts) {
+  char b[16];
+  uptimeText(b, sizeof(b), 42); EXPECT_STREQ(b, "42s");
+  uptimeText(b, sizeof(b), 59 * 60 + 59); EXPECT_STREQ(b, "59m");
+  uptimeText(b, sizeof(b), 5 * 3600 + 12 * 60); EXPECT_STREQ(b, "5h 12m");
+  uptimeText(b, sizeof(b), 3 * 86400 + 4 * 3600 + 59 * 60); EXPECT_STREQ(b, "3d 4h");
+  uptimeText(b, sizeof(b), 0xFFFFFFFFu); EXPECT_STREQ(b, "49710d 6h");
+}
+
+// Both pages draw on the screen: no log, a new one, idle, very busy, and the most there can be
+TEST(Ui2Air, PagesStayOnTheScreen) {
+  const int clips = clipped;
+  MapCanvas c;
+  Status s;
+  s.page = 1;
+  drawStatus(c, s);   // no log at all
+  AirLog a;
+  s.air = &a;
+  drawStatus(c, s);
+  a.tick(2000, 0, 0);
+  drawStatus(c, s);
+  uint32_t ms = 2000, rx = 0, tx = 0;
+  for (int t = 0; t < 3600; t++) { a.tick(ms += 1000, rx, tx); }
+  drawStatus(c, s);
+  int lit = 0;
+  for (int x = 0; x < 128; x++) lit += c.get(x, 62);
+  EXPECT_EQ(lit, 0) << "idle: no bars";
+  for (int t = 0; t < 3700; t++) { rx += t % 3 ? 2000 : 0; tx += 99; a.tick(ms += 1000, rx, tx); }
+  drawStatus(c, s);
+  lit = 0;
+  for (int x = 8; x < 128; x++) lit += c.get(x, 43);
+  EXPECT_GT(lit, 100) << "full bars";
+  a.up_ms = 0xFFFFFFFFFFull;
+  drawStatus(c, s);
+  s.page = 0;
+  drawStatus(c, s);
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
+// The trace tool's title, a long name, is cut to what's left of the round-trip time, and doesn't run under it
+TEST(Ui2Hardening, RouteTitleLeavesTheTime) {
+  const int clips = clipped;
+  const char* nm[3] = { "North Hill Repeater", "x", "y" };
+  const char* titles[] = { "North Hill Repeater", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "Bob", "" };
+  for (const char* title : titles) {
+    for (int state = 0; state < 3; state++) {
+      Route ro;
+      uint8_t p[2] = { 1, 2 };
+      ro.sent(5, p, 2, 1000, 5000);
+      if (state == 1) { int8_t sn[2] = { 20, -8 }; ro.answer(5, (const uint8_t*)sn, 2, 3, 99999); }
+      if (state == 2) ro.timedOut(999999);
+      MapCanvas c, r;
+      r.clear();
+      drawRoute(c, ro, title, nm, 1000 + 123456);
+      char right[16];
+      if (state == 0) snprintf(right, sizeof(right), "123s");
+      else if (state == 1) snprintf(right, sizeof(right), "%lums", (unsigned long)ro.rtt_ms);
+      else snprintf(right, sizeof(right), "no answer");
+      r.textRight(font_small, 127, 8, right);
+      int left = 128;
+      for (int y = 0; y < 10; y++) for (int x = 0; x < 128; x++) if (r.get(x, y) && x < left) left = x;
+      for (int y = 0; y < 10; y++)
+        for (int x = left - 2; x < 128; x++) ASSERT_EQ(c.get(x, y), r.get(x, y)) << title << " " << state << " at " << x << "," << y;
+    }
+  }
+  EXPECT_EQ(clips, clipped) << "text off the screen";
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   MapCanvas::clipHook() = &onClip;

@@ -2272,11 +2272,18 @@ void UITask::startIdle() {
 }
 
 #if UI_V2
+static ui2::AirLog air_log;   // uptime and the last hour of airtime, for the status screen
+static void statusTick(const BaseChatMesh* mesh) {   // from the loop: it keeps the time itself, a sample a second
+  if (mesh) air_log.tick(millis(), (uint32_t)mesh->getReceiveAirTime(), (uint32_t)mesh->getTotalAirTime());
+}
+
 // What the status screen shows
 ui2::Status UITask::status(uint32_t now, const char* clock, const char* date) {
   ui2::Status s;
   s.clock = clock;
   s.date = date;
+  s.page = (millis() - _status_lit) / 6000 % 2;   // two pages, 6 s each, from the first each time it lights
+  s.air = &air_log;
   const ui2::Battery& b = ((ToolsScreen *) tools_screen)->battery();
   if (b.n) {
     s.batt = (int)lroundf(b.percent());
@@ -3471,6 +3478,7 @@ void UITask::loop() {
   if (_sos->due(millis())) sosSend();
   ((Ui2Screen *) v2_screen)->tick();
   ((ToolsScreen *) tools_screen)->tick();
+  statusTick(the_mesh);
   if (_inbox->expire(millis())) { _next_refresh = 0; _inbox->changes++; }
   unreadLed();
   checkBattery();

@@ -1020,7 +1020,10 @@ inline void drawRoute(MapCanvas& c, const Route& r, const char* title, const cha
   if (r.waiting) snprintf(right, sizeof(right), "%lus", (unsigned long)((now_ms - r.sent_ms) / 1000));
   else if (r.answered) snprintf(right, sizeof(right), "%lums", (unsigned long)r.rtt_ms);
   else if (r.tries) snprintf(right, sizeof(right), "no answer");
-  header(c, title, right);
+  char t[32];   // the name, cut to what's left of the time
+  snprintf(t, sizeof(t), "%s", title);
+  fitText(font_bold, t, 127 - MapCanvas::leftPad(font_bold, t) - (right[0] ? MapCanvas::textWidth(font_small, right) + 4 : 0));
+  header(c, t, right);
   char h[10];
   if (r.hops() == 0) snprintf(h, sizeof(h), "direct");
   else snprintf(h, sizeof(h), r.hops() == 1 ? "%d hop" : "%d hops", r.hops());
@@ -1108,6 +1111,63 @@ inline void drawSpot(MapCanvas& c, const Spot& s, const Here& h, uint32_t now_se
 }
 
 
+// ---- airtime: how busy the channel has been, and how much of that was us
+// Fed once a second with the mesh's running totals of millis heard and sent; keeps a minute-by-minute hour of them.
+struct AirLog {
+  enum { MINUTES = 60 };
+  uint16_t rx[MINUTES] = {}, tx[MINUTES] = {};   // millis heard / sent in each whole minute
+  uint8_t head = 0, n = 0;                       // the next slot, and how many minutes are kept
+  uint32_t part_ms = 0, part_rx = 0, part_tx = 0;   // the minute so far
+  uint32_t last_ms = 0, last_rx = 0, last_tx = 0;
+  uint64_t up_ms = 0;                            // since boot, past the wrap of millis()
+  bool started = false;
+
+  void tick(uint32_t ms, uint32_t rx_total, uint32_t tx_total) {
+    if (!started) { started = true; up_ms = last_ms = ms; last_rx = rx_total; last_tx = tx_total; return; }
+    const uint32_t dt = ms - last_ms;   // also across the wrap, as are the totals
+    if (dt < 1000) return;
+    last_ms = ms;
+    up_ms += dt;
+    part_rx += rx_total - last_rx; part_tx += tx_total - last_tx;
+    last_rx = rx_total; last_tx = tx_total;
+    part_ms += dt;
+    while (part_ms >= 60000) {   // a minute ended, or more if the loop stalled
+      rx[head] = (uint16_t)(part_rx < 60000 ? part_rx : 60000);
+      tx[head] = (uint16_t)(part_tx < 60000 ? part_tx : 60000);
+      head = (head + 1) % MINUTES;
+      if (n < MINUTES) n++;
+      part_rx = part_tx = 0;
+      part_ms -= 60000;
+    }
+  }
+  // Millis on the air in the minute going on and the mins - 1 before it: all of it, or only ours. 'span': the time that covers
+  uint32_t air(int mins, bool ours, uint32_t& span) const {
+    uint32_t a = part_tx + (ours ? 0 : part_rx);
+    span = part_ms;
+    for (int i = 0, k = head; i < mins - 1 && i < n; i++) {
+      k = (k ? k : MINUTES) - 1;
+      a += tx[k] + (ours ? 0 : rx[k]);
+      span += 60000;
+    }
+    return a;
+  }
+  // Tenths of a percent of the last 10 minutes that the channel carried packets, heard or sent; -1 while too new to say
+  int busy() const {
+    uint32_t span, a = air(10, false, span);
+    if (span < 10000) return -1;
+    return (int)((a < span ? a : span) * 1000 / span);
+  }
+  uint32_t txHour() const { uint32_t span; return air(60, true, span); }   // millis we sent in the last hour
+  uint32_t upSecs() const { return (uint32_t)(up_ms / 1000); }
+};
+
+inline void uptimeText(char* b, size_t size, uint32_t s) {
+  if (s < 60) snprintf(b, size, "%us", (unsigned)s);
+  else if (s < 3600) snprintf(b, size, "%um", (unsigned)(s / 60));
+  else if (s < 86400) snprintf(b, size, "%uh %um", (unsigned)(s / 3600), (unsigned)(s / 60 % 60));
+  else snprintf(b, size, "%ud %uh", (unsigned)(s / 86400), (unsigned)(s / 3600 % 24));
+}
+
 // ---- the status screen: what's going on, in rows, as on a tool
 
 struct Status {
@@ -1131,6 +1191,8 @@ struct Status {
   int8_t gps = -1;            // -1: none, 0: no fix, 1: a fix
   int sats = 0;
   float lat = 0, lon = 0;
+  uint8_t page = 0;             // 0: the device, 1: the air
+  const AirLog* air = nullptr;  // uptime and airtime, if known
 };
 
 inline void statusRow(MapCanvas& c, int y, const char* label, const char* value) {
@@ -1139,6 +1201,46 @@ inline void statusRow(MapCanvas& c, int y, const char* label, const char* value)
   snprintf(b, sizeof(b), "%s", value);
   fitText(font_small, b, 106);
   c.text(font_small, 21, y, b);
+}
+
+inline int barPx(uint32_t v, uint32_t full) { return v >= full ? 22 : (int)((v * 22 + full - 1) / full); }
+
+// The second page: since when, how busy the channel is, how much we sent, and the last hour of it, a minute a bar
+inline void drawStatusAir(MapCanvas& c, const AirLog* a) {
+  char b[32], t[24];
+  const char* row[3] = { "-", "-", "-" };
+  if (a) {
+    uptimeText(b, sizeof(b), a->upSecs());
+    row[0] = b;
+    const int busy = a->busy();   // tenths of a percent
+    if (busy >= 0) snprintf(t, sizeof(t), "%d.%d%% in 10m", busy / 10, busy % 10);
+    if (busy >= 0) row[1] = t;
+  }
+  statusRow(c, 19, "UP", row[0]);
+  statusRow(c, 28, "BUSY", row[1]);
+  if (a) {
+    const uint32_t ms = a->txHour(), pm = (ms + 1800) / 3600;   // and per mille of the hour, as duty cycles go
+    snprintf(b, sizeof(b), "%u.%us in 1h, %u.%u%%", (unsigned)(ms / 1000), (unsigned)(ms / 100 % 10), (unsigned)(pm / 10), (unsigned)(pm % 10));
+    row[2] = b;
+  }
+  statusRow(c, 37, "TX", row[2]);
+  // the chart: 22 px for 10, 25, 50 or 100 % (the number on the left), whichever the busiest minute fits; ours dotted
+  for (int x = 8; x < 128; x += 2) c.pixel(x, 63);
+  if (!a || !a->n) return;
+  uint32_t peak = 0;
+  for (int i = 0; i < a->n; i++) if ((uint32_t)a->rx[i] + a->tx[i] > peak) peak = a->rx[i] + a->tx[i];   // kept from 0 up
+  const int pm = peak <= 6000 ? 100 : peak <= 15000 ? 250 : peak <= 30000 ? 500 : 1000;
+  const uint32_t full = 60UL * pm;
+  for (int i = 0, k = a->head; i < a->n; i++) {
+    k = (k ? k : AirLog::MINUTES) - 1;
+    const int x = 126 - 2 * i, h = barPx(a->rx[k] + a->tx[k], full), ht = barPx(a->tx[k], full);
+    c.rect(x, 64 - h, 2, h - ht);
+    for (int y = 64 - ht; y < 64; y++) c.pixel(x + (y & 1), y);
+  }
+  for (int x = 8; x < 128; x += 4) c.pixel(x, 41);
+  snprintf(t, sizeof(t), "%d", pm / 10);   // the tiny font has no %
+  c.rect(0, 41, 8, 7, MapCanvas::CLEAR);
+  c.text(font_tiny, 0, 46, t);
 }
 
 inline void drawStatus(MapCanvas& c, const Status& s) {
@@ -1153,6 +1255,8 @@ inline void drawStatus(MapCanvas& c, const Status& s) {
     c.textRight(font_bold, 127, 8, b);
   }
   for (int i = 0; i < 128; i += 2) c.pixel(i, 10);
+  c.rect(s.page ? 66 : 56, 10, 6, 1);   // which page
+  if (s.page) return drawStatusAir(c, s.air);
 
   if (s.batt >= 0) {
     x = snprintf(b, sizeof(b), "%d.%02dV", s.batt_mv / 1000, (s.batt_mv % 1000) / 10);
