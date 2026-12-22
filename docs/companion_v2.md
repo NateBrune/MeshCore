@@ -34,15 +34,23 @@ On the map and radar pages the inputs work as before (triple tap cycles the zoom
   the screen, like a wrong password). It's saved as `hello` in the UI prefs.
 - **Action ring**: Inbox, SOS, Tools and Settings. NEXT moves around it, ACT chooses. Sending an
   advert is the Advert page, two taps along from home; the radar is the Compass, in Tools.
-- **Settings**: when idle (Off: the screen turns off; Wake up: and lights up for packets, messages,
-  pings and traces; Saver: a screensaver instead), which screensaver (the Show, Radar, Node tour,
-  Live map, Names, Clock, Status, Live radar; Live map only with a map installed), when the screen
-  turns off, km or miles, a 24 or 12 hour clock, and the time zone. Three taps change one.
+- **Settings**: in three groups, as the Tools are. Three taps open a group and change a setting;
+  Back goes up to Settings, on the group you came from.
+  - *Display*: when the screen turns off, km or miles, and the unread LED (on by default: while
+    messages are unread and the screen is off, an LED flashes for 40 ms every 4 s. The green one on
+    the RAK4631, the only one on the T114, which also lights while sending; `unread_led` in the UI prefs).
+  - *Time*: a 24 or 12 hour clock, and the time zone.
+  - *Idle*: when idle (Off: the screen turns off; Wake up: and lights up for packets, messages,
+    pings and traces; Saver: a screensaver instead), and which screensaver (the Show, Radar, Node
+    tour, Live map, Names, Clock, Status, Live radar; Live map only with a map installed).
   The time zone is the one set from the app, or Auto: from the GPS position, its longitude with
   Europe's own zones and summer time as in North America and Europe. Close for most places, not
   all; three taps go through every zone and back to Auto.
   Two screensavers are dark most of the time: Status lights up for 12 s every minute, Live only
   when a packet comes. A tap on them while dark goes straight back to where you were.
+- **Low battery**: on battery, the screen lights up for a few seconds with "Battery 15%", and
+  later "Battery low 5%". Each comes once, and again only after the battery was charged above it
+  (by 5 %, read on battery). Not in the first minute after it is turned on, while the reading settles.
 - **Inbox**: conversations with people and channels, newest first, then your favourite contacts
   (starred in the app) and every channel that is set up but quiet so far, so you can write to
   them first. A bar marks an SOS.

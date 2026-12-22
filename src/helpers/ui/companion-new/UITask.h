@@ -66,6 +66,7 @@ class MapView;
   #define UI_V2  0
 #endif
 #if UI_V2
+#include "UITaskLogic.h"
 namespace ui2 { class Inbox; struct Sos; struct Msg; struct Here; class Motion; struct Target; class Replies; struct Status; }
 class MapCanvas;
 #endif
@@ -161,6 +162,11 @@ class UITask : public AbstractUITask {
   int _shown_taps = 0;          // taps counted so far, shown in the corner
   void addToInbox(bool channel, const uint8_t* key, const char* name, const char* text, uint8_t hops);
   void sosSend();
+  ui2::UnreadBlink _unread_blink;
+  ui2::LowBattery _low_batt;
+  unsigned long _batt_checked = 0;
+  void unreadLed();      // flashes now and then while messages are unread and the screen is off
+  void checkBattery();   // a warning at 15 % and at 5 %
 #endif
 
   void userLedHandler();
