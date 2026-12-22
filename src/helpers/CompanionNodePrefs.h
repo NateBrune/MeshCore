@@ -114,6 +114,7 @@ public:
   uint8_t ui_tz_auto = 0; // the time zone from where we are (GPS), not tz_offset
   #if defined(UI_V2) && UI_V2
   uint8_t ui_unread_led = 1; // 2.0: an LED flashes now and then for unread messages, while the screen is off
+  uint8_t ui_live = 0;       // 2.0: what Live shows: 0 = all packets, 1 = messages, 2 = adverts (MapView::PacketKind)
   #endif
 #endif
 
@@ -304,6 +305,7 @@ private:
     def("tz_auto", _parent->ui_tz_auto);
   #if defined(UI_V2) && UI_V2
     def("unread_led", _parent->ui_unread_led);
+    def("live", _parent->ui_live);
   #endif
     // a file from other firmware can hold values this one doesn't know
     if (_parent->ui_idle >= 3) _parent->ui_idle = UI_IDLE_DEFAULT;
@@ -312,6 +314,7 @@ private:
     if (_parent->ui_tz_auto > 1) _parent->ui_tz_auto = 0;
   #if defined(UI_V2) && UI_V2
     if (_parent->ui_unread_led > 1) _parent->ui_unread_led = 1;
+    if (_parent->ui_live > 2) _parent->ui_live = 0;
   #endif
     }
   public:
