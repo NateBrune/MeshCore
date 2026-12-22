@@ -143,9 +143,11 @@ public:
 #endif
     return x;
   }
-  // How far right to start text at the left edge, so a first glyph that reaches left of its spot ("#", "y") stays whole
+  // How far right to start text at the left edge, so a first glyph that reaches left of its spot ("#", "y") stays whole.
+  // Bytes without a glyph (UTF-8, such as an emoji) aren't drawn, so the first one that is counts
   static int leftPad(const MapFont& f, const char* s) {
-    auto g = glyph(f, *s);
+    const MapGlyph* g = NULL;
+    while (*s && !(g = glyph(f, *s))) s++;
     return g && g->x < 0 ? -g->x : 0;
   }
   int textRight(const MapFont& f, int x, int y, const char* s, int mode = SET) { return text(f, x - textWidth(f, s), y, s, mode); }

@@ -326,8 +326,8 @@ public:
   enum { SAMPLE_MS = 30000, N = 64, LONG_MS = 15 * 60000, LONG_N = 96, CHARGES = 4, READ_MS = 5000, SETTLE_MS = 3 * 60000 };
   enum State { UNKNOWN, DRAINING, CHARGING, FULL, NOT_CHARGING };   // the last: plugged in, and still going down
   struct Charge {
-    uint32_t start;        // seconds since the epoch
-    uint16_t minutes;
+    uint32_t start;        // seconds since the epoch, when the RTC is set
+    uint16_t minutes;      // counted in millis: the RTC jumps when it gets set
     uint8_t from, to;      // percent
     bool usb, open;
   };
@@ -361,7 +361,7 @@ public:
       last_sample = now_ms;
       push((uint16_t)(sum / sum_n));
       sum = 0; sum_n = 0;
-      update(now_secs);
+      update(now_ms, now_secs);
     }
     if (now_ms - long_at >= LONG_MS) {
       long_at = now_ms;
@@ -418,7 +418,8 @@ public:
 private:
   uint32_t last_read = 0, last_sample = 0, long_at = 0, sum = 0;
   int sum_n = 0;
-  uint32_t calm_since = 0;   // when it stopped looking like charging
+  uint32_t calm_since = 0;   // millis when it stopped looking like charging
+  uint32_t open_ms = 0;      // millis when the open charge started
   int fresh = 0;             // samples since the power changed and the voltage settled
   uint32_t settle_until = 0;
   float plug_pct = -1;       // before the charger made it read higher
@@ -445,7 +446,7 @@ private:
       state = DRAINING;
     }
   }
-  void update(uint32_t now_secs) {
+  void update(uint32_t now_ms, uint32_t now_secs) {
     const float r = rate(20);   // the last ten minutes
     const float p = percent();
     State s;
@@ -460,7 +461,7 @@ private:
         if (num_charges < CHARGES) num_charges++;
         for (int i = num_charges - 1; i > 0; i--) charges[i] = charges[i - 1];
         c = &charges[0];
-        c->start = now_secs; c->minutes = 0; c->open = true;
+        open_ms = now_ms; c->minutes = 0; c->open = true;
         const int back = (fresh < 20 ? fresh : 20) - 1;
         c->from = (uint8_t)(ext && plug_pct >= 0 ? plug_pct : rate(20) > 0 && back > 0 ? lipoPercent(at(back)) : p);
         c->usb = ext;
@@ -469,10 +470,12 @@ private:
     if (c && c->open) {
       c->to = (uint8_t)p;
       if (ext) c->usb = true;
-      c->minutes = (uint16_t)((now_secs - c->start) / 60);
+      const uint32_t secs = (now_ms - open_ms) / 1000;
+      c->start = now_secs - secs;   // follows the RTC when it gets set
+      c->minutes = (uint16_t)(secs < 65535u * 60 ? secs / 60 : 65535);
       if (s != CHARGING) {
-        if (!calm_since) calm_since = now_secs;
-        if (s == FULL || now_secs - calm_since > 300) {
+        if (!calm_since) calm_since = now_ms | 1;
+        if (s == FULL || now_ms - calm_since > 300000UL) {
           c->open = false;
           if (c->to <= c->from && !c->usb) {   // not a charge after all: the tail of one, or noise
             for (int i = 0; i + 1 < num_charges; i++) charges[i] = charges[i + 1];
@@ -578,7 +581,8 @@ inline void drawBattery(MapCanvas& c, const Battery& b, int page, uint32_t now_m
       snprintf(t, sizeof(t), "%d.%02d", lo / 1000, (lo % 1000) / 10); c.text(font_small, 99, gy + gh, t);
       if (!day) {
         snprintf(t, sizeof(t), "%+dmV", (int)lroundf(b.mvSlope() * (b.n - 1)));
-        c.text(font_small, 99, gy + gh / 2 + 3, t);
+        if (MapCanvas::textWidth(font_small, t) > 31) t[strlen(t) - 2] = 0;   // the unit, if it doesn't fit
+        c.textRight(font_small, 127, gy + gh / 2 + 3, t);
       } else {
         c.text(font_small, 99, gy + gh / 2 + 3, "24h");
       }
