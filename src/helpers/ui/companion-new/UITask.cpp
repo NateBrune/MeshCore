@@ -1590,8 +1590,8 @@ public:
         int n;
         const uint8_t* g = groupItems(_group, n);
         ui2::MenuItem* all = liveItems(ms);
-        ui2::MenuItem it[8];
-        for (int i = 0; i < n; i++) it[i] = all[g[i]];
+        ui2::MenuItem it[T_COUNT];   // room for any group
+        for (int i = 0; i < n && i < T_COUNT; i++) it[i] = all[g[i]];
         ui2::drawMenu(_c, groupTitle(_group), it, n, _sel, _hl.value(ms));
         gliding = _hl.moving(ms);
         break;
